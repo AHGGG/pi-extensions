@@ -452,7 +452,7 @@ export class ScratchpadStore {
           item.summary = change.summary;
           item.summaryTextHash = digest(item.text);
         }
-        if (JSON.stringify(item) !== before) item.updatedAt = now < item.updatedAt ? item.updatedAt : now;
+        if (JSON.stringify(item) !== before && now >= item.updatedAt) item.updatedAt = now;
       }
     } else {
       const removed = new Set(ids);
