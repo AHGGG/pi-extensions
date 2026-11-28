@@ -61,6 +61,17 @@ function compactionItemsFromEvent(event: JsonObject): unknown[] {
   return items.filter((item) => isObject(item) && item.type === "compaction");
 }
 
+function compactionItemKey(item: JsonObject): string {
+  return JSON.stringify(item, (_key, value: unknown) => {
+    if (!isObject(value)) return value;
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, value[key]]),
+    );
+  });
+}
+
 export async function collectCompactionSse(
   stream: ReadableStream<Uint8Array>,
   options: {
@@ -102,7 +113,7 @@ export async function collectCompactionSse(
     }
     for (const candidate of compactionItemsFromEvent(parsed)) {
       const item = validateCompactionItem(candidate, options.maxItemBytes);
-      items.set(JSON.stringify(item), item);
+      items.set(compactionItemKey(item), item);
     }
   };
   const processLine = (line: string) => {
@@ -183,13 +194,19 @@ function isRetainedCompactContent(value: unknown): value is JsonObject {
 }
 
 function isRetainedCompactMessage(value: unknown): value is JsonObject {
-  return (
-    isObject(value) &&
-    value.role === "user" &&
-    (value.type === undefined || value.type === "message") &&
-    Array.isArray(value.content) &&
-    value.content.length > 0 &&
-    value.content.every(isRetainedCompactContent)
+  if (
+    !isObject(value) ||
+    (value.role !== "user" && value.role !== "developer") ||
+    (value.type !== undefined && value.type !== "message") ||
+    !Array.isArray(value.content) ||
+    value.content.length === 0
+  ) {
+    return false;
+  }
+  return value.content.every((part) =>
+    value.role === "developer"
+      ? isObject(part) && part.type === "input_text" && typeof part.text === "string"
+      : isRetainedCompactContent(part),
   );
 }
 
