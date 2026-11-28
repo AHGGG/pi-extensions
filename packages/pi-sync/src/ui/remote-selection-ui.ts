@@ -2,25 +2,28 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { defineMenu, runMenu } from "@narumitw/pi-tui-kit";
 import { createSyncBackend, type SyncBackendFactory } from "../backends/backend-factory.js";
 import type { RemoteHead, SyncBackend } from "../backends/sync-backend.js";
-import {
-  loadConfig,
-  loadPartialConfig,
-  type SyncSetupStorageReview,
-  syncConfigReviewFingerprint,
-} from "../settings/config.js";
+import { loadConfig, syncCheckConfigFingerprint, syncConfigReviewFingerprint } from "../settings/config.js";
 import { SyncSetupReviewChangedError, updateSyncSetup } from "../settings/settings-management.js";
-import type { AnySyncConfig, PartialConfig } from "../settings/settings-types.js";
+import type { AnySyncConfig } from "../settings/settings-types.js";
+import { sameSyncExclude } from "../sync/exclude-policy.js";
 import { readSnapshotForHead } from "../sync/remote-snapshot.js";
 import { throwIfAborted } from "../sync/signals.js";
 import { errorMessage } from "../sync/sync-errors.js";
+import { captureMutationOwner } from "../sync/sync-local.js";
 import {
   compareSyncInclude,
   inspectRemoteSelection,
   type RemoteSelectionDecision,
   type RemoteSelectionState,
   sameSyncInclude,
+  syncDirectoryPolicyKey,
 } from "../sync/sync-policy.js";
-import { type RunRoute, type RunRouteResult, runCancellableOperation } from "./cancellable-operation.js";
+import {
+  type RunRoute,
+  type RunRouteResult,
+  runCancellableOperation,
+  runCancellableTask,
+} from "./cancellable-operation.js";
 import { setSyncStatus } from "./sync-status.js";
 import { safeTerminalText } from "./terminal-text.js";
 
@@ -50,11 +53,23 @@ export async function showRemoteSelectionReview(
   factory: SyncBackendFactory = createSyncBackend,
   options: RemoteSelectionReviewOptions = {},
 ): Promise<RemoteSelectionReviewResult> {
+  const validateOwner = captureMutationOwner(ctx, signal);
+  const isCurrent = () => isReviewOwnerCurrent(validateOwner);
   try {
+    validateOwner();
     let decision = options.decision;
     if (!decision) {
-      const inspected = await inspectConfiguredRemoteSelection(ctx, setupName, signal, factory);
-      if (!inspected || signal?.aborted) return { kind: "stale" };
+      const inspection = await runCancellableTask(
+        ctx,
+        "Checking remote content list…",
+        (workSignal) => inspectConfiguredRemoteSelection(ctx, setupName, workSignal, factory, validateOwner),
+        { signal, isCurrent, cancelledMessage: null },
+      );
+      if (!isCurrent()) return { kind: "stale" };
+      if (inspection.kind !== "completed") return { kind: inspection.kind === "cancelled" ? "back" : "closed" };
+      validateOwner();
+      const inspected = inspection.value;
+      if (!inspected) return { kind: "stale" };
       // A successful fresh read can supersede an old explicit mismatch without
       // changing local settings. This is not user cancellation or proof of file equality.
       if (inspected.kind === "empty" || inspected.state.kind !== "different") {
@@ -95,12 +110,23 @@ export async function showRemoteSelectionReview(
         signal,
         factory,
         options,
+        validateOwner,
       );
       if (result.kind !== "refresh") return result;
-      const refreshed = await runWithOptionalStateAccess(options, () =>
-        inspectConfiguredRemoteSelection(ctx, currentDecision.setupName, signal, factory),
+      const refresh = await runCancellableTask(
+        ctx,
+        "Refreshing remote content list…",
+        (workSignal) =>
+          runWithOptionalStateAccess(options, () =>
+            inspectConfiguredRemoteSelection(ctx, currentDecision.setupName, workSignal, factory, validateOwner),
+          ),
+        { signal, isCurrent, cancelledMessage: null },
       );
-      if (!refreshed || signal?.aborted) return { kind: "stale" };
+      if (!isCurrent()) return { kind: "stale" };
+      if (refresh.kind !== "completed") return { kind: refresh.kind === "cancelled" ? "back" : "closed" };
+      validateOwner();
+      const refreshed = refresh.value;
+      if (!refreshed) return { kind: "stale" };
       if (refreshed.kind === "empty") {
         options.onSelectionResolved?.();
         ctx.ui.notify("Remote storage no longer has a snapshot or synced-content list.", "warning");
@@ -119,11 +145,11 @@ export async function showRemoteSelectionReview(
       currentDecision = decisionFromState(refreshed.config, refreshed.state);
     }
   } catch (error) {
-    if (signal?.aborted) return { kind: "stale" };
+    if (!isCurrent()) return { kind: "stale" };
     ctx.ui.notify(`Could not review synced content: ${errorMessage(error)}`, "error");
     return { kind: "back" };
   } finally {
-    setSyncStatus(ctx, undefined);
+    if (isCurrent()) setSyncStatus(ctx, undefined);
   }
 }
 
@@ -137,6 +163,7 @@ async function showSelectionDifference(
   sessionSignal: AbortSignal | undefined,
   factory: SyncBackendFactory,
   options: Pick<RemoteSelectionReviewOptions, "cancelLabel" | "onSelectionResolved" | "withStateAccess">,
+  validateOwner: () => void,
 ): Promise<DifferenceFlowResult> {
   type Screen = "choice" | "review" | "saved";
   type Action = "adopt" | "keep" | "cancel" | "continue" | "done";
@@ -144,8 +171,9 @@ async function showSelectionDifference(
     decision: RemoteSelectionDecision;
     saved: boolean;
   }
+  const isCurrent = () => isReviewOwnerCurrent(validateOwner);
   let flowState: FlowState = { decision: initialDecision, saved: false };
-  let continuationReview: PartialConfig | undefined;
+  let continuationFingerprint: string | undefined;
   let nextResult: RemoteSelectionReviewResult | undefined;
   let refreshRequested = false;
   const route = origin === "settings" ? "sync" : origin;
@@ -163,18 +191,26 @@ async function showSelectionDifference(
             description: "Compare exact remote-only, device-only, and ordered lists.",
             to: "review",
           },
-          {
-            id: "adopt",
-            label: "Use remote content list",
-            description: "Save the reviewed list on this device without pulling files.",
-            action: "adopt",
-          },
-          {
-            id: "keep",
-            label: "Keep this device's content list and update remote…",
-            description: "Open the existing exact force-push preview without skipping confirmation.",
-            action: "keep",
-          },
+          ...(adoptionUnavailable(state.decision)
+            ? []
+            : [
+                {
+                  id: "adopt",
+                  label: "Use remote content list",
+                  description: "Save the reviewed rules on this device without pulling files.",
+                  action: "adopt" as const,
+                },
+              ]),
+          ...(scopesDiffer(state.decision)
+            ? []
+            : [
+                {
+                  id: "keep",
+                  label: "Keep this device's content list and update remote…",
+                  description: "Open the existing exact force-push preview without skipping confirmation.",
+                  action: "keep" as const,
+                },
+              ]),
           { id: "cancel", label: options.cancelLabel ?? "Cancel", action: "cancel" },
         ],
         hint: "back",
@@ -215,41 +251,84 @@ async function showSelectionDifference(
       adopt: async ({ state, signal: actionSignal }) => {
         const signal = combineSignals(sessionSignal, actionSignal);
         try {
-          const currentConfig = await loadConfig(state.decision.setupName);
-          if (signal.aborted) return { kind: "close" as const };
-          assertLocalSelectionCurrent(currentConfig, state.decision);
-          if (!currentConfig.include.includes("sessions") && state.decision.remoteInclude.includes("sessions")) {
-            const acknowledged = await ctx.ui.confirm(
-              "Use a content list that includes session conversations?",
-              "Session JSONL may contain prompts, tool output, file paths, images, and secrets. This saves the list only; it does not pull files.",
-              { signal },
-            );
-            if (signal.aborted) return { kind: "close" as const };
-            if (!acknowledged) return { kind: "stay" as const };
-          }
-          const review = await runWithOptionalStateAccess(options, async () => {
-            const loaded = await loadAdoptionReview(state.decision, signal, factory);
-            if (signal.aborted) throw signal.reason;
-            await revalidateAndAdopt(loaded, state.decision, signal);
-            return loaded;
-          });
-          if (signal.aborted) return { kind: "close" as const };
+          const adoption = await runCancellableTask(
+            ctx,
+            "Checking and saving remote content list…",
+            async (workSignal, _onCommit, onDialog) => {
+              const ownedSignal = workSignal ?? signal;
+              const currentConfig = await loadConfig(state.decision.setupName);
+              ownedSignal.throwIfAborted();
+              validateOwner();
+              assertLocalSelectionCurrent(currentConfig, state.decision);
+              const refusal = adoptionUnavailable(state.decision);
+              if (refusal) throw new Error(refusal);
+              if (!currentConfig.include.includes("sessions") && state.decision.remoteInclude.includes("sessions")) {
+                onDialog?.(true);
+                let acknowledged: boolean;
+                try {
+                  acknowledged = await ctx.ui.confirm(
+                    "Use a content list that includes session conversations?",
+                    "Session JSONL may contain prompts, tool output, file paths, images, and secrets. This saves the list only; it does not pull files.",
+                    { signal: ownedSignal },
+                  );
+                } finally {
+                  onDialog?.(false);
+                }
+                ownedSignal.throwIfAborted();
+                validateOwner();
+                if (!acknowledged) return undefined;
+              }
+              if (
+                !currentConfig.scope &&
+                state.decision.remoteExclude !== undefined &&
+                currentConfig.exclude === undefined
+              ) {
+                onDialog?.(true);
+                let confirmed: boolean;
+                try {
+                  confirmed = await ctx.ui.confirm(
+                    "Adopt excluded paths?",
+                    "This upgrades settings to version 6 / snapshots to version 4. Older clients must refuse them. Both content lists are saved; no files transfer and old history is not erased.",
+                    { signal: ownedSignal },
+                  );
+                } finally {
+                  onDialog?.(false);
+                }
+                ownedSignal.throwIfAborted();
+                validateOwner();
+                if (!confirmed) return undefined;
+              }
+              return runWithOptionalStateAccess(options, async () => {
+                const loaded = await loadAdoptionReview(state.decision, ownedSignal, factory, validateOwner);
+                ownedSignal.throwIfAborted();
+                validateOwner();
+                await revalidateAndAdopt(loaded, state.decision, ownedSignal, validateOwner);
+                return loaded;
+              });
+            },
+            {
+              signal,
+              isCurrent,
+              cancelAcrossDialogs: true,
+              cancelledMessage: "Remote content-list adoption cancelled.",
+            },
+          );
+          if (signal.aborted || adoption.kind === "closed") return { kind: "close" as const };
+          if (adoption.kind === "cancelled" || !adoption.value) return { kind: "stay" as const };
+          validateOwner();
           options.onSelectionResolved?.();
-          continuationReview = {
-            ...review.storageReview,
-            setupName: state.decision.setupName,
+          continuationFingerprint = syncCheckConfigFingerprint({
+            ...adoption.value.config,
             include: [...state.decision.remoteInclude],
-            automatic: review.config.automatic,
-            automaticTransfer: review.config.automaticTransfer,
-            agentMode: review.config.agentMode,
-            continuous: review.config.continuous,
-            onSwitch: review.config.onSwitch,
-            showStatus: review.config.showStatus,
-          };
+            exclude: adoptedExclude(state.decision),
+            ...(adoption.value.config.scope
+              ? { reinclude: [...(state.decision.remoteDirectory?.reinclude ?? [])] }
+              : {}),
+          });
           flowState = { decision: state.decision, saved: true };
           return { kind: "to" as const, screen: "saved" as const };
         } catch (error) {
-          if (signal.aborted) return { kind: "close" as const };
+          if (signal.aborted || !isCurrent()) return { kind: "close" as const };
           if (isStaleReviewError(error)) {
             ctx.ui.notify(`${errorMessage(error)} Refreshing the comparison.`, "warning");
             refreshRequested = true;
@@ -268,6 +347,7 @@ async function showSelectionDifference(
         try {
           const latest = await loadConfig(state.decision.setupName);
           if (signal.aborted) return { kind: "close" as const };
+          validateOwner();
           assertLocalSelectionCurrent(latest, state.decision);
           const result = await runCancellableOperation(
             ctx,
@@ -283,7 +363,7 @@ async function showSelectionDifference(
           );
           return handleNestedRouteResult(result, "push");
         } catch (error) {
-          if (signal.aborted) return { kind: "close" as const };
+          if (signal.aborted || !isCurrent()) return { kind: "close" as const };
           if (isStaleReviewError(error)) {
             ctx.ui.notify(`${errorMessage(error)} Refreshing the comparison.`, "warning");
             refreshRequested = true;
@@ -294,12 +374,13 @@ async function showSelectionDifference(
         }
       },
       continue: async ({ state, signal: actionSignal }) => {
-        if (!runRoute || !continuationReview) return { kind: "stay" as const };
+        if (!runRoute || !continuationFingerprint) return { kind: "stay" as const };
         const signal = combineSignals(sessionSignal, actionSignal);
         try {
-          const latest = await loadPartialConfig(state.decision.setupName);
+          const latest = await loadConfig(state.decision.setupName);
           if (signal.aborted) return { kind: "close" as const };
-          if (!sameContinuationReview(latest, continuationReview)) {
+          validateOwner();
+          if (syncCheckConfigFingerprint(latest) !== continuationFingerprint) {
             throw new StaleRemoteSelectionReviewError(
               `Sync setup “${safeTerminalText(state.decision.setupName)}” changed after the remote content list was saved.`,
             );
@@ -312,7 +393,7 @@ async function showSelectionDifference(
           });
           return handleNestedRouteResult(result, route);
         } catch (error) {
-          if (signal.aborted) return { kind: "close" as const };
+          if (signal.aborted || !isCurrent()) return { kind: "close" as const };
           ctx.ui.notify(`Could not continue: ${errorMessage(error)}`, "error");
           return { kind: "stay" as const };
         }
@@ -350,10 +431,10 @@ async function showSelectionDifference(
   const menuResult = await runMenu(ctx, menu, {
     getState: () => flowState,
     signal: sessionSignal,
-    isCurrent: () => !sessionSignal?.aborted,
+    isCurrent,
     onError: (_menuCtx, error) => ctx.ui.notify(errorMessage(error), "error"),
   });
-  if (sessionSignal?.aborted || menuResult.kind === "stale") return { kind: "stale" };
+  if (!isCurrent() || menuResult.kind === "stale") return { kind: "stale" };
   if (refreshRequested) return { kind: "refresh" };
   if (nextResult) return nextResult;
   if (menuResult.kind === "closed") {
@@ -364,7 +445,6 @@ async function showSelectionDifference(
 
 interface AdoptionReview {
   config: AnySyncConfig;
-  storageReview: SyncSetupStorageReview;
   backend: SyncBackend;
   reviewedHead: RemoteHead;
 }
@@ -373,54 +453,92 @@ async function loadAdoptionReview(
   decision: RemoteSelectionDecision,
   signal: AbortSignal,
   factory: SyncBackendFactory,
+  validateOwner: () => void,
 ): Promise<AdoptionReview> {
   const config = await loadConfig(decision.setupName);
   throwIfAborted(signal);
+  validateOwner();
   assertLocalSelectionCurrent(config, decision);
-  const partial = await loadPartialConfig(decision.setupName);
-  throwIfAborted(signal);
-  if (!sameSyncInclude(partial.include, decision.localInclude)) {
-    throw new StaleRemoteSelectionReviewError(
-      `Sync setup “${safeTerminalText(decision.setupName)}” changed while the comparison was open.`,
-    );
-  }
   const backend = await factory(config);
   throwIfAborted(signal);
+  validateOwner();
   const reviewedHead = await backend.readHead(signal);
   throwIfAborted(signal);
+  validateOwner();
   if (!reviewedHead) {
     throw new StaleRemoteSelectionReviewError("Remote storage changed while the comparison was open.");
   }
   const snapshot = await readSnapshotForHead(backend, reviewedHead, signal);
   throwIfAborted(signal);
-  const state = inspectRemoteSelection(config.include, snapshot);
-  if (state.kind !== "different" || !sameSyncInclude(state.include, decision.remoteInclude)) {
+  validateOwner();
+  const state = inspectRemoteSelection(config.include, snapshot, config.exclude, config);
+  if (
+    state.kind !== "different" ||
+    !sameSyncInclude(state.include, decision.remoteInclude) ||
+    !sameSyncExclude(state.exclude, decision.remoteExclude) ||
+    !matchesRemoteDirectory(state, decision)
+  ) {
     throw new StaleRemoteSelectionReviewError("Remote synced content changed while the comparison was open.");
   }
-  return { config, storageReview: partial, backend, reviewedHead };
+  return { config, backend, reviewedHead };
 }
 
-async function revalidateAndAdopt(review: AdoptionReview, decision: RemoteSelectionDecision, signal: AbortSignal) {
+async function revalidateAndAdopt(
+  review: AdoptionReview,
+  decision: RemoteSelectionDecision,
+  signal: AbortSignal,
+  validateOwner: () => void,
+) {
   const currentHead = await review.backend.readHead(signal);
   throwIfAborted(signal);
+  validateOwner();
   if (!currentHead || !review.backend.sameRevision(review.reviewedHead.revision, currentHead.revision)) {
     throw new StaleRemoteSelectionReviewError("Remote storage changed while the comparison was open.");
   }
   const currentSnapshot = await readSnapshotForHead(review.backend, currentHead, signal);
   throwIfAborted(signal);
-  const currentState = inspectRemoteSelection(review.config.include, currentSnapshot);
-  if (currentState.kind !== "different" || !sameSyncInclude(currentState.include, decision.remoteInclude)) {
+  validateOwner();
+  const currentState = inspectRemoteSelection(
+    review.config.include,
+    currentSnapshot,
+    review.config.exclude,
+    review.config,
+  );
+  if (
+    currentState.kind !== "different" ||
+    !sameSyncInclude(currentState.include, decision.remoteInclude) ||
+    !sameSyncExclude(currentState.exclude, decision.remoteExclude) ||
+    !matchesRemoteDirectory(currentState, decision)
+  ) {
     throw new StaleRemoteSelectionReviewError("Remote synced content changed while the comparison was open.");
   }
   await updateSyncSetup(
     decision.setupName,
-    (setup) => ({
-      ...setup,
-      sync: { ...setup.sync, include: [...decision.remoteInclude] },
-    }),
+    (setup) => {
+      validateOwner();
+      const refusal = adoptionUnavailable(decision);
+      if (refusal) throw new Error(refusal);
+      const exclude = adoptedExclude(decision);
+      if (setup.sync.scope === "agent-directory") {
+        return {
+          ...setup,
+          sync: {
+            ...setup.sync,
+            exclude,
+            reinclude: [...(decision.remoteDirectory?.reinclude ?? [])],
+            sessions: decision.remoteInclude.includes("sessions"),
+          },
+        };
+      }
+      return {
+        ...setup,
+        sync: { ...setup.sync, include: [...decision.remoteInclude], ...(exclude === undefined ? {} : { exclude }) },
+      };
+    },
     {
-      expectedStorage: review.storageReview,
+      expectedConfigFingerprint: syncCheckConfigFingerprint(review.config),
       expectedInclude: decision.localInclude,
+      upgradeExclude: adoptedExclude(decision) !== undefined,
       signal,
     },
   );
@@ -431,6 +549,7 @@ async function inspectConfiguredRemoteSelection(
   setupName: string | undefined,
   signal: AbortSignal | undefined,
   factory: SyncBackendFactory,
+  validateOwner: () => void,
 ): Promise<
   | { kind: "empty"; config: AnySyncConfig }
   | { kind: "selection"; config: AnySyncConfig; state: RemoteSelectionState }
@@ -438,18 +557,22 @@ async function inspectConfiguredRemoteSelection(
 > {
   const config = await loadConfig(setupName);
   if (signal?.aborted) return undefined;
-  setSyncStatus(ctx, `checking synced content for ${safeTerminalText(config.setupName)}`);
+  validateOwner();
+  setSyncStatus(ctx, `checking synced content for ${safeTerminalText(config.setupName)}`, { activity: "checking" });
   const backend = await factory(config);
   if (signal?.aborted) return undefined;
+  validateOwner();
   const head = await backend.readHead(signal);
   if (signal?.aborted) return undefined;
+  validateOwner();
   if (!head) return { kind: "empty", config };
   const snapshot = await readSnapshotForHead(backend, head, signal);
   if (signal?.aborted) return undefined;
+  validateOwner();
   return {
     kind: "selection",
     config,
-    state: inspectRemoteSelection(config.include, snapshot),
+    state: inspectRemoteSelection(config.include, snapshot, config.exclude, config),
   };
 }
 
@@ -501,12 +624,67 @@ async function showLegacyDiscovery(
   });
 }
 
+function adoptedExclude(decision: RemoteSelectionDecision) {
+  return decision.remoteExclude === undefined
+    ? decision.localExclude === undefined
+      ? undefined
+      : []
+    : [...decision.remoteExclude];
+}
+
+function scopesDiffer(decision: RemoteSelectionDecision) {
+  return decision.localDirectory?.scope !== decision.remoteDirectory?.scope;
+}
+
+function adoptionUnavailable(decision: RemoteSelectionDecision) {
+  if (scopesDiffer(decision))
+    return "Scope differs. Configure a setup with the remote scope to join it; this location is not migrated in place.";
+  if (
+    decision.remoteDirectory?.scope &&
+    decision.remoteInclude.includes("sessions") &&
+    !decision.localInclude.includes("sessions")
+  )
+    return "Enable session sync explicitly in Settings before adopting these rules.";
+}
+
+function matchesRemoteDirectory(
+  state: Extract<RemoteSelectionState, { kind: "different" }>,
+  decision: RemoteSelectionDecision,
+) {
+  return (
+    syncDirectoryPolicyKey(state) ===
+    syncDirectoryPolicyKey({
+      include: decision.remoteInclude,
+      exclude: decision.remoteExclude,
+      ...decision.remoteDirectory,
+    })
+  );
+}
+
+function directoryReviewLines(decision: RemoteSelectionDecision) {
+  if (!decision.localDirectory?.scope && !decision.remoteDirectory?.scope) return [];
+  const unavailable = adoptionUnavailable(decision);
+  return [
+    `Remote scope: ${decision.remoteDirectory?.scope ? "Pi agent directory" : "selected paths or legacy"}`,
+    `This device scope: ${decision.localDirectory?.scope ? "Pi agent directory" : "selected paths"}`,
+    `Remote re-included paths: ${safeList(decision.remoteDirectory?.reinclude ?? [])}`,
+    `This device re-included paths: ${safeList(decision.localDirectory?.reinclude ?? [])}`,
+    ...(unavailable ? [unavailable] : []),
+  ];
+}
+
 function selectionSummaryLines(decision: RemoteSelectionDecision) {
   const comparison = compareSyncInclude(decision.localInclude, decision.remoteInclude);
   return [
     `Sync setup: ${safeTerminalText(decision.setupName)}`,
     "Nothing changed. Review both lists before choosing what happens next.",
-    ...(comparison.remoteOnly.length === 0 && comparison.localOnly.length === 0
+    ...directoryReviewLines(decision),
+    ...excludeReviewLines(decision),
+    ...(!decision.localDirectory?.scope &&
+    !decision.remoteDirectory?.scope &&
+    comparison.remoteOnly.length === 0 &&
+    comparison.localOnly.length === 0 &&
+    sameSyncExclude(decision.localExclude, decision.remoteExclude)
       ? ["Only the ordering differs; membership is the same."]
       : [`Remote-only paths: ${comparison.remoteOnly.length} · Device-only paths: ${comparison.localOnly.length}`]),
   ];
@@ -515,7 +693,12 @@ function selectionSummaryLines(decision: RemoteSelectionDecision) {
 function formatSelectionDifference(decision: RemoteSelectionDecision) {
   const comparison = compareSyncInclude(decision.localInclude, decision.remoteInclude);
   return [
-    ...(comparison.remoteOnly.length === 0 && comparison.localOnly.length === 0
+    ...directoryReviewLines(decision),
+    ...(!decision.localDirectory?.scope &&
+    !decision.remoteDirectory?.scope &&
+    comparison.remoteOnly.length === 0 &&
+    comparison.localOnly.length === 0 &&
+    sameSyncExclude(decision.localExclude, decision.remoteExclude)
       ? ["Only ordering differs; both lists contain the same paths.", ""]
       : []),
     "Remote-only paths:",
@@ -538,6 +721,7 @@ function formatSelectionDifference(decision: RemoteSelectionDecision) {
       ? decision.localInclude.map((item, index) => `${index + 1}. ${safeTerminalText(item)}`)
       : ["(none)"]),
     "",
+    ...excludeReviewLines(decision),
     "Using the remote list saves settings only and does not pull files.",
   ].join("\n");
 }
@@ -548,15 +732,30 @@ function formatRemoteSelectionSummary(decision: RemoteSelectionDecision) {
     `Synced content for “${safeTerminalText(decision.setupName)}” differs from this device.`,
     `Remote-only: ${safeList(comparison.remoteOnly)}`,
     `Device-only: ${safeList(comparison.localOnly)}`,
-    ...(comparison.remoteOnly.length === 0 && comparison.localOnly.length === 0
+    ...directoryReviewLines(decision),
+    ...(!decision.localDirectory?.scope &&
+    !decision.remoteDirectory?.scope &&
+    comparison.remoteOnly.length === 0 &&
+    comparison.localOnly.length === 0 &&
+    sameSyncExclude(decision.localExclude, decision.remoteExclude)
       ? [
           "Only ordering differs.",
           `Remote order: ${safeList(decision.remoteInclude)}`,
           `Device order: ${safeList(decision.localInclude)}`,
         ]
       : []),
+    ...excludeReviewLines(decision),
     "Run /sync in TUI to choose a content list; RPC review is read-only.",
   ].join("\n");
+}
+
+function excludeReviewLines(decision: RemoteSelectionDecision) {
+  if (decision.localExclude === undefined && decision.remoteExclude === undefined) return [];
+  return [
+    `Remote excluded paths: ${safeList(decision.remoteExclude ?? [])}`,
+    `This device excluded paths: ${safeList(decision.localExclude ?? [])}`,
+    "Removed exclusions can expose or replace content; old history is not erased.",
+  ];
 }
 
 function formatLegacySummary(config: AnySyncConfig, discovered: readonly string[]) {
@@ -572,32 +771,29 @@ function decisionFromState(
     configIdentity: syncConfigReviewFingerprint(config),
     localInclude: [...config.include],
     remoteInclude: [...state.include],
+    ...(config.exclude === undefined ? {} : { localExclude: [...config.exclude] }),
+    ...(state.exclude === undefined ? {} : { remoteExclude: [...state.exclude] }),
+    ...(config.scope ? { localDirectory: { scope: config.scope, reinclude: config.reinclude } } : {}),
+    ...(state.scope ? { remoteDirectory: { scope: state.scope, reinclude: state.reinclude } } : {}),
   };
 }
 
 function assertLocalSelectionCurrent(config: AnySyncConfig, decision: RemoteSelectionDecision) {
   if (
     syncConfigReviewFingerprint(config) === decision.configIdentity &&
-    sameSyncInclude(config.include, decision.localInclude)
+    sameSyncInclude(config.include, decision.localInclude) &&
+    sameSyncExclude(config.exclude, decision.localExclude) &&
+    syncDirectoryPolicyKey(config) ===
+      syncDirectoryPolicyKey({
+        include: decision.localInclude,
+        exclude: decision.localExclude,
+        ...decision.localDirectory,
+      })
   ) {
     return;
   }
   throw new StaleRemoteSelectionReviewError(
     `Sync setup “${safeTerminalText(config.setupName)}” changed while the comparison was open.`,
-  );
-}
-
-function sameContinuationReview(left: PartialConfig, right: PartialConfig) {
-  return (
-    left.setupName === right.setupName &&
-    left.connectionName === right.connectionName &&
-    left.storageKind === right.storageKind &&
-    left.storagePath === right.storagePath &&
-    left.bucket === right.bucket &&
-    left.branch === right.branch &&
-    Boolean(left.agentMode) === Boolean(right.agentMode) &&
-    Boolean(left.continuous) === Boolean(right.continuous) &&
-    sameSyncInclude(left.include, right.include)
   );
 }
 
@@ -639,6 +835,15 @@ function runWithOptionalStateAccess<T>(
   task: () => Promise<T>,
 ) {
   return options.withStateAccess ? options.withStateAccess(task) : task();
+}
+
+function isReviewOwnerCurrent(validateOwner: () => void) {
+  try {
+    validateOwner();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function combineSignals(sessionSignal: AbortSignal | undefined, actionSignal: AbortSignal) {

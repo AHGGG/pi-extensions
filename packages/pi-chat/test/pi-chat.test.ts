@@ -1006,7 +1006,10 @@ test("legacy identity settings without a display mode remain status-only without
       { terminal: { rows: 24 }, requestRender() {} },
       { fg: (_color: string, text: string) => text },
     );
-    assert.match(widget.render(80).join("\n"), /^chat ·/u);
+    const lines = widget.render(80);
+    assert.match(lines[0] ?? "", /^─ ▾ Chat · #pi-dev/u);
+    assert.match(lines[1] ?? "", /^0 active · 0 direct neighbors/u);
+    assert.equal(lines[2], "/chat to open");
     await emit(mock, "session_shutdown", { reason: "quit" }, ctx.ctx);
   });
 });

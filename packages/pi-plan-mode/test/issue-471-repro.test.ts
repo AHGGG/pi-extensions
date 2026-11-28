@@ -3,7 +3,7 @@ import { test } from "vitest";
 import { PLAN_MODE_MAX_CHARS } from "../src/completion-tool.js";
 import planModeExtension from "../src/plan-mode.js";
 import { type ActiveImplementationPlan, restorePlanModeState } from "../src/state.js";
-import { createCustomSelectorHarness, createMockContext, createMockPi } from "./support.js";
+import { createCustomSelectorHarness, createMockContext, createMockPi, restoreMockPlanModeState } from "./support.js";
 import { renderMockWidget } from "./widget-support.js";
 
 const PLAN = `# Compaction-safe implementation
@@ -267,7 +267,9 @@ test("implementation transition rejects a busy run before committing and succeed
   idle = true;
   await mock.commands.get("plan")?.handler("implement", context.ctx);
   assert.equal(context.statuses.get("plan-mode"), "plan implementing");
-  assert.match(renderMockWidget(context.widgets.get("plan-mode-plan")).join("\n"), /implementation plan active/i);
+  const widget = renderMockWidget(context.widgets.get("plan-mode-plan"));
+  assert.match(widget[0] ?? "", /▾ Plan mode · Implementation active/u);
+  assert.deepEqual(widget.slice(1), ["Use /plan to show, replace, or clear it."]);
   assert.deepEqual(mock.rawPi.getActiveTools(), ["read", "edit", "plan_mode_question", "plan_mode_complete"]);
   assert.equal(mock.sentUserMessages.at(-1)?.options, undefined);
   const activeState = latestState(mock.entries);
@@ -683,7 +685,10 @@ test("starting a new Plan-mode workflow supersedes the active implementation", a
     context.ctx,
   )) as { messages: Record<string, unknown>[] };
   assert.match(String(transformed.messages[0]?.content), /CONTRACT v1: PLAN/u);
-  assert.deepEqual(transformed.messages.slice(1), [{ role: "user", content: "design a replacement" }]);
+  assert.deepEqual(transformed.messages.slice(1, -1), [{ role: "user", content: "design a replacement" }]);
+  assert.equal(transformed.messages.length, 3);
+  assert.equal(transformed.messages.at(-1)?.customType, "plan-mode-interaction");
+  assert.match(String(transformed.messages.at(-1)?.content), /INTERACTION CONTRACT v1: QUESTIONS/);
 });
 
 test("a superseded session start cannot publish stale settings or UI state", async () => {
@@ -769,5 +774,6 @@ test("resume and shutdown retain branch-local implementation state while clearin
   await mock.events.get("session_shutdown")?.[0]?.({}, context.ctx);
   assert.equal(context.statuses.get("plan-mode"), undefined);
   assert.equal(context.widgets.get("plan-mode-plan"), undefined);
-  assert.equal(latestState(mock.entries)?.activeImplementation?.plan, PLAN);
+  assert.deepEqual(mock.entries, []);
+  assert.equal(restoreMockPlanModeState(mock, [resumedEntry]).activeImplementation?.plan, PLAN);
 });

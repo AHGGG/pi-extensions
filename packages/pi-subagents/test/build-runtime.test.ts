@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { DefaultResourceLoader, initTheme, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { stripVTControlCharacters } from "node:util";
+import {
+  CustomMessageComponent,
+  DefaultResourceLoader,
+  initTheme,
+  SettingsManager,
+  ToolExecutionComponent,
+} from "@earendil-works/pi-coding-agent";
+import { getKeybindings, KeybindingsManager, setKeybindings, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { createTuiHarness } from "@narumitw/pi-tui-kit/testing";
 import { afterAll, describe, test } from "vitest";
 import { type BuildMetadata, registerRuntimeBuilderContract } from "../../../test/runtime-builder-contract.js";
@@ -13,7 +21,13 @@ const { packageRoot, loadBuilder } = registerRuntimeBuilderContract({
   packageId: "pi-subagents",
   forbiddenEagerInputs: ["src/menu.ts", "src/settings-ui.ts"],
   forbiddenEagerExternals: ["@narumitw/pi-tui-kit"],
-  allowedEagerExternals: ["@narumitw/pi-tui-kit/editor-status-widget"],
+  allowedEagerExternals: [
+    "@narumitw/pi-tui-kit/editor-status-widget",
+    "@narumitw/pi-tui-kit/editor-status-publisher",
+    "@narumitw/pi-tui-kit/editor-status-view",
+    "@narumitw/pi-tui-kit/editor-status-collection",
+    "@narumitw/pi-tui-kit/terminal-document",
+  ],
   entries: {
     index: "src/index.ts",
     "child-communication-bridge": "src/child-communication-bridge.ts",
@@ -189,6 +203,10 @@ describe("generated Jiti entrypoints", { concurrent: false, shuffle: false }, ()
           [...(main?.tools.keys() ?? [])],
           ["subagent_spawn", "subagent_inspect", "subagent_cancel", "subagent_wait", "subagent_send"],
         );
+        for (const tool of main.tools.values()) {
+          assert.equal(typeof tool.definition.renderCall, "function");
+          assert.equal(typeof tool.definition.renderResult, "function");
+        }
         assert.deepEqual(
           Object.keys(
             (main?.tools.get("subagent_send")?.definition.parameters as { properties?: Record<string, unknown> })
@@ -196,6 +214,169 @@ describe("generated Jiti entrypoints", { concurrent: false, shuffle: false }, ()
           ),
           ["recipient", "requestId", "message"],
         );
+      },
+    );
+  });
+
+  test("generated message renderers use the real host's injected expansion hints", async ({ signal }) => {
+    await ensureFixture();
+    initTheme("dark", false);
+    await loaders.run(
+      () =>
+        new DefaultResourceLoader({
+          cwd: root,
+          agentDir,
+          settingsManager: SettingsManager.inMemory({}),
+          additionalExtensionPaths: [join(output, "index.ts")],
+        }),
+      signal,
+      (loader) => {
+        const loaded = loader.getExtensions();
+        assert.deepEqual(loaded.errors, []);
+        const main = loaded.extensions[0];
+        assert.ok(main);
+        const previous = getKeybindings();
+        const bindings = new KeybindingsManager({
+          "app.tools.expand": { defaultKeys: "ctrl+o", description: "Expand tool and message output" },
+        });
+        setKeybindings(bindings);
+        try {
+          for (const customType of ["pi-subagents-completion", "pi-subagents-message"]) {
+            bindings.setUserBindings({});
+            const renderer = main.messageRenderers.get(customType);
+            assert.ok(renderer);
+            const message = {
+              role: "custom" as const,
+              customType,
+              content: "Private native child body\u0007\u202e",
+              display: true,
+              timestamp: 0,
+            };
+            const before = JSON.stringify(message);
+            const actions: string[] = [];
+            const component = new CustomMessageComponent(message, (value, options, theme) =>
+              renderer(
+                value,
+                {
+                  ...options,
+                  keyText(action) {
+                    actions.push(action);
+                    return options.keyText(action);
+                  },
+                },
+                theme,
+              ),
+            );
+            const render = () => stripVTControlCharacters(component.render(100).join("\n"));
+            assert.deepEqual(actions, ["app.tools.expand"]);
+            assert.match(render(), /Subagent (?:job completion|message)/u);
+            assert.match(render(), /\(ctrl\+o to expand\)/u);
+            assert.doesNotMatch(render(), /Private native child body/u);
+
+            bindings.setUserBindings({ "app.tools.expand": ["ctrl+shift+o"] });
+            component.invalidate();
+            assert.match(render(), /ctrl\+shift\+o to expand/u);
+            assert.equal(bindings.matches("\u001b[111;6u", "app.tools.expand"), true);
+
+            bindings.setUserBindings({ "app.tools.expand": [] });
+            component.invalidate();
+            assert.match(render(), /Subagent (?:job completion|message)/u);
+            assert.doesNotMatch(render(), /to expand|Private native child body/u);
+            const collapsedCalls = actions.length;
+            component.setExpanded(true);
+            const rawExpanded = component.render(100).join("\n");
+            assert.match(stripVTControlCharacters(rawExpanded), /Private native child body/u);
+            for (const control of ["\u0007", "\u202e"]) assert.equal(rawExpanded.includes(control), false);
+            assert.equal(actions.length, collapsedCalls);
+            for (const width of [0, 1, 2, 4, 20, 80]) {
+              for (const line of component.render(width)) assert.ok(visibleWidth(line) <= width);
+            }
+            component.setExpanded(false);
+            bindings.setUserBindings({ "app.tools.expand": ["ctrl+o", "ctrl+shift+o"] });
+            component.invalidate();
+            assert.match(render(), /ctrl\+o\/ctrl\+shift\+o to expand/u);
+            assert.ok(actions.every((action) => action === "app.tools.expand"));
+            assert.equal(JSON.stringify(message), before);
+          }
+        } finally {
+          setKeybindings(previous);
+        }
+      },
+    );
+  });
+
+  test("generated conversation rows render decoded outcomes through native Pi components", async ({ signal }) => {
+    await ensureFixture();
+    initTheme("dark", false);
+    await loaders.run(
+      () =>
+        new DefaultResourceLoader({
+          cwd: root,
+          agentDir,
+          settingsManager: SettingsManager.inMemory({}),
+          additionalExtensionPaths: [join(output, "index.ts")],
+        }),
+      signal,
+      (loader) => {
+        const loaded = loader.getExtensions();
+        assert.deepEqual(loaded.errors, []);
+        const main = loaded.extensions[0];
+        assert.ok(main);
+        const payload = {
+          jobId: "job_native",
+          state: "partial",
+          timedOut: false,
+          result: "# Native findings\n\n- Decoded result",
+          error: "Verification failed",
+          limitations: ["No live provider"],
+        };
+        const definition = main.tools.get("subagent_wait")?.definition;
+        assert.ok(definition?.renderResult);
+        const renderResult = definition.renderResult;
+        let resultRendered = false;
+        const row = new ToolExecutionComponent(
+          "subagent_wait",
+          "native_wait",
+          { jobId: payload.jobId },
+          undefined,
+          {
+            ...definition,
+            renderResult(...args) {
+              resultRendered = true;
+              return renderResult(...args);
+            },
+          },
+          { requestRender() {} } as TUI,
+          root,
+        );
+        row.updateResult({ content: [{ type: "text", text: '{"truncated' }], details: payload, isError: false });
+        assert.ok(resultRendered);
+        assert.match(stripVTControlCharacters(row.render(100).join("\n")), /job_native · partial/u);
+        row.setExpanded(true);
+        const expanded = stripVTControlCharacters(row.render(100).join("\n"));
+        assert.match(expanded, /Native findings/u);
+        assert.match(expanded, /Decoded result/u);
+        assert.match(expanded, /Verification failed/u);
+        assert.doesNotMatch(expanded, /truncated|\\n/u);
+        const renderer = main.messageRenderers.get("pi-subagents-completion");
+        assert.ok(renderer);
+        const notification = new CustomMessageComponent(
+          {
+            role: "custom",
+            customType: "pi-subagents-completion",
+            content: '{"truncated',
+            details: payload,
+            display: true,
+            timestamp: 0,
+          },
+          renderer,
+        );
+        assert.match(stripVTControlCharacters(notification.render(100).join("\n")), /job_native · partial/u);
+        notification.setExpanded(true);
+        const body = stripVTControlCharacters(notification.render(100).join("\n"));
+        assert.match(body, /Native findings/u);
+        assert.match(body, /Decoded result/u);
+        assert.doesNotMatch(body, /truncated|\\n/u);
       },
     );
   });
@@ -226,7 +407,7 @@ describe("generated Jiti entrypoints", { concurrent: false, shuffle: false }, ()
             const running = command.handler(route, context.ctx);
             try {
               await tui.waitForOpen();
-              assert.match(tui.render().join("\n"), route === "" ? /Jobs/u : /Show widget/u);
+              assert.match(tui.render().join("\n"), route === "" ? /Jobs/u : /Preview · sample jobs/u);
             } finally {
               tui.press("ctrl+c");
               await running;
@@ -355,6 +536,7 @@ fs.closeSync(4);
       JSON.stringify({
         communication: { host: "127.0.0.1", port: 31_337, token: "a".repeat(64) },
         expectedTools: ["subagent_send", "subagent_wait"],
+        selection: { provider: "test", model: "model", thinkingLevel: "off" },
       }),
     );
     const code = await closed;

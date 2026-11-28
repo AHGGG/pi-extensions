@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import { inspectSync } from "@narumitw/pi-sync-daemon/engine/sync/sync-inspection";
 import { vi } from "vitest";
 import { loadConfig } from "../src/settings/config.js";
 import { localConfigPath } from "../src/settings/config-file.js";
@@ -7,9 +8,12 @@ import type { PiSyncSettingsV3 } from "../src/settings/settings-types.js";
 import { createSnapshot } from "../src/snapshot/snapshot.js";
 import { stageMergeBaseline } from "../src/state/merge-baseline-store.js";
 import { readStateForConfig } from "../src/state/sync-state-store.js";
-import { inspectSync } from "../src/sync/sync-inspection.js";
-import { createSyncLoaders, type SyncDependencies } from "../src/sync/sync-loaders.js";
+import type { ContinuousClock } from "../src/sync/continuous-sync.js";
 import { syncBoth } from "../src/sync/sync-mutations.js";
+import {
+  createEngineTestLoaders as createSyncLoaders,
+  type EngineTestDependencies as SyncDependencies,
+} from "./engine-loaders.js";
 import type { MemorySyncBackend } from "./memory-sync-backend.js";
 
 export function requiredHome(settings: PiSyncSettingsV3) {
@@ -36,10 +40,11 @@ export function continuousDependencies(
 ): Partial<SyncDependencies> {
   return {
     loadSyncInspection: async () => ({
-      inspectSync: (config, options, signal) => inspectSync(config, options, signal, () => backend),
+      inspectSync: (config, options, signal, _factory, timings) =>
+        inspectSync(config, options, signal, () => backend, timings),
     }),
     loadSyncOperations: async () => ({
-      ...(await import("../src/sync/sync-operations.js")),
+      ...(await import("@narumitw/pi-sync-daemon/engine/sync/sync-operations")),
       syncBoth: (ctx, options) => syncBoth(ctx, options, () => backend),
     }),
     ...overrides,
@@ -48,6 +53,29 @@ export function continuousDependencies(
 export function continuousLoaders(backend: MemorySyncBackend, overrides: Partial<SyncDependencies> = {}) {
   return createSyncLoaders(continuousDependencies(backend, overrides));
 }
+/** Advance only between completed cycles; keep filesystem leases on real time. */
+export class ContinuousTestClock implements ContinuousClock {
+  private value = Date.now();
+  readonly tasks = new Set<{ at: number; run(): void }>();
+  now = () => this.value;
+  random = () => 0;
+  schedule = (ms: number, run: () => void) => {
+    const task = { at: this.value + ms, run };
+    this.tasks.add(task);
+    return () => {
+      this.tasks.delete(task);
+    };
+  };
+  advance(ms: number) {
+    this.value += ms;
+    for (const task of [...this.tasks]) {
+      if (task.at > this.value) continue;
+      this.tasks.delete(task);
+      task.run();
+    }
+  }
+}
+
 export async function waitStatus(statuses: ReadonlyMap<string, string | undefined>, expected: RegExp) {
   await vi.waitFor(() => assert.match(statuses.get("sync") ?? "", expected), { timeout: 1500, interval: 5 });
 }

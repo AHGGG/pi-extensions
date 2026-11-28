@@ -1,7 +1,9 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { defineMenu, runConfirmation, runMenu, runTask, sanitizeTerminalText } from "@narumitw/pi-tui-kit";
+import type { EditorStatusItemHandle } from "@narumitw/pi-tui-kit/editor-status-collection";
 import type { SubagentSettings } from "./settings.js";
 import { JOB_STATES, type JobSummary } from "./types.js";
+import type { SubagentWidgetControls } from "./widget.js";
 
 interface SubagentsMenuState {
   settings: SubagentSettings;
@@ -16,16 +18,19 @@ interface SubagentsMenuOptions {
   getState(): SubagentsMenuState;
   cancelJob(jobId: string, signal: AbortSignal): Promise<void>;
   showSettings(signal: AbortSignal): Promise<"back" | "close" | "stale">;
+  widget?: SubagentWidgetControls;
 }
 
 export async function showSubagentsMenu(ctx: ExtensionCommandContext, options: SubagentsMenuOptions): Promise<void> {
   if (options.signal.aborted || !options.isCurrent()) return;
   let selectedJobId: string | undefined;
+  let selectedItem: EditorStatusItemHandle | undefined;
+  const widget = ctx.mode === "tui" ? options.widget : undefined;
   const current = (signal: AbortSignal) => !signal.aborted && options.isCurrent();
   const menu = defineMenu<
     SubagentsMenuState,
     "main" | "jobs" | "job" | "status" | "help",
-    "selectJob" | "cancelJob" | "settings"
+    "selectJob" | "cancelJob" | "settings" | "itemView"
   >({
     start: "main",
     screens: {
@@ -60,7 +65,19 @@ export async function showSubagentsMenu(ctx: ExtensionCommandContext, options: S
           kind: "actions",
           title: "Subagent Job",
           lines: job ? jobLines(job) : ["This job is no longer available."],
-          items: job && isActive(job) ? [{ id: "cancel", label: "Cancel job…", action: "cancelJob" }] : [],
+          items:
+            job && isActive(job)
+              ? [
+                  { id: "cancel", label: "Cancel job…", action: "cancelJob" },
+                  ...(widget && selectedItem
+                    ? [
+                        { id: "expand", label: "Widget: job details", action: "itemView" as const },
+                        { id: "compact", label: "Widget: job summary", action: "itemView" as const },
+                        { id: "remove", label: "Remove from widget (keep job)", action: "itemView" as const },
+                      ]
+                    : []),
+                ]
+              : [],
           hint: "back",
         };
       },
@@ -91,18 +108,25 @@ export async function showSubagentsMenu(ctx: ExtensionCommandContext, options: S
           "The model uses subagent_spawn to start jobs, subagent_inspect to check them, and subagent_wait to wait for results.",
           "subagent_send sends a message; subagent_cancel cancels a job.",
           "Jobs are session-only. The runtime retains up to 32 terminal jobs for up to 24 hours.",
-          "Settings changes display preferences only. All four settings default to true.",
-          "Successful saves apply immediately. Use /reload after manual settings edits.",
+          "Settings controls the status above the editor and shows a preview with sample jobs.",
+          "Saved preferences apply immediately. View controls affect only this session. Use /reload after manual settings edits.",
           "In RPC mode, Settings reports the user settings file path.",
         ],
         hint: "back",
       }),
     },
     actions: {
+      itemView: ({ itemId, signal }) => {
+        if (!current(signal)) return { kind: "close" };
+        if (itemId === "compact" || itemId === "expand" || itemId === "remove") selectedItem?.[itemId]();
+        selectedItem = selectedJobId === undefined ? undefined : widget?.item(selectedJobId);
+        return { kind: "stay" };
+      },
       selectJob: ({ itemId, signal }) => {
         if (!current(signal)) return { kind: "close" };
         if (!options.getState().jobs.some((job) => job.jobId === itemId)) return { kind: "stay" };
         selectedJobId = itemId;
+        selectedItem = widget?.item(itemId);
         return { kind: "to", screen: "job" };
       },
       settings: async ({ signal }) => {

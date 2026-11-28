@@ -9,7 +9,7 @@ import { enableContinuous } from "./continuous-test-helpers.js";
 import { withTempHome } from "./helpers.js";
 import { createMergeFixture } from "./merged-sync-fixture.js";
 
-for (const route of ["sync", "sync --invalid-flag", "status", "sync --setup other"])
+for (const route of ["sync", "sync --invalid-flag", "diff", "sync --setup other"])
   test(`only validated explicit sync routes request background retry: ${route}`, async () =>
     withTempHome(async (agentDir) => {
       await createMergeFixture(agentDir);
@@ -18,9 +18,9 @@ for (const route of ["sync", "sync --invalid-flag", "status", "sync --setup othe
       const mock = agentContext(selectRemote);
       const loaders = createSyncLoaders({
         loadSyncOperations: async () => ({
-          ...(await import("../src/sync/sync-operations.js")),
+          ...(await import("@narumitw/pi-sync-daemon/engine/sync/sync-operations")),
           syncBoth: async () => "applied" as const,
-          status: async () => {},
+          diff: async () => {},
         }),
       });
       await handleCommand(
@@ -50,7 +50,7 @@ test("Sync now in the manager uses the same explicit retry boundary", async () =
     const retried: (string | undefined)[] = [];
     const loaders = createSyncLoaders({
       loadSyncOperations: async () => ({
-        ...(await import("../src/sync/sync-operations.js")),
+        ...(await import("@narumitw/pi-sync-daemon/engine/sync/sync-operations")),
         syncBoth: async () => "applied" as const,
       }),
     });
@@ -62,6 +62,6 @@ test("Sync now in the manager uses the same explicit retry boundary", async () =
       createSyncAttentionController(),
       (setup) => retried.push(setup),
     );
-    assert.deepEqual(retried, [undefined]);
+    assert.deepEqual(retried, ["home"]);
     assert.equal(mock.requests.length, 0);
   }));

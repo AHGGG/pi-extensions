@@ -10,6 +10,8 @@ Root `package.json#allowScripts` is the reviewed policy. Required third-party in
 
 Review the actual artifact and install-time behavior, not only its manifest name or registry metadata. npm matches registry approvals against resolved name/version identity. Registry-style approvals do not authorize a similarly named file, remote tarball, or Git dependency. Broad semver ranges and dist-tags are not valid version-scoped approvals. Denial wins when entries conflict.
 
+The reviewed `tsc-rs` postinstall validates its packaged native compiler version and optimizes its own POSIX launcher; unsupported environments retain the Node launcher. Its exact-version approval lives in the root manifest. Root `npm run typecheck` and pre-commit use `tsc-rs` for workspace `--noEmit` checks by default, while test compilation and JavaScript/declaration builds retain official TypeScript.
+
 `fsevents` installation scripts are denied. Its reviewed artifact includes a native binary and no install lifecycle script or `binding.gyp`, although registry metadata and the lockfile indicate installation scripts. CI does not run a dedicated macOS installation job. Run the native smoke below on macOS after a clean install when validating platform compatibility; Linux skips this optional dependency and cannot establish macOS compatibility. A native smoke failure must be investigated, not fixed by automatically approving metadata scripts.
 
 The preflight rejects unexpected toolchain versions, disabled strict policy, changed release age, script-ignore/allow-all bypasses, exclusions other than the exact Kit exception below, and explicit `before` cutoffs. An environment `allow-scripts` policy is rejected; an ignored lower-priority user/global `.npmrc` allowlist is not mistaken for an active override. Complete npm configuration is never logged by the preflight.
@@ -27,6 +29,26 @@ A range may select an older eligible version; a fresh exact version or range wit
 If an update fails, inspect the manifest and lockfile diff, then use Git to restore only that attempted update or choose eligible versions and rerun verification. The updater requires a clean worktree before mutation but can leave manifest edits when npm rejects a proposal; there is no automatic rollback.
 
 For an urgent patch, prefer an eligible fixed version where possible. Otherwise review the artifact, advisory, age exception, and exact resulting lockfile diff explicitly, and obtain maintainer approval for a targeted temporary exception during lockfile generation. Do not broaden the exact Kit exclusion, disable strict policy, or silently add overrides to CI. Subsequent normal installs must pass the unchanged preflight and script policy; retaining the reviewed lock does not establish that every entry is three days old.
+
+## Dependency compatibility
+
+`npm run check:dependencies`, also run by `npm run check` locally and in CI, checks that each
+SemVer dev dependency range fits inside its declared peer range and that npm's actual installed tree
+has no missing or invalid required dependencies or peers. Optional peers can be absent, but installed
+peers must satisfy their ranges. Extraneous packages alone do not fail this compatibility check.
+The check also compares each installed root/workspace peer with its declared SemVer range, even when
+npm replaces that peer edge with a same-name regular, optional, or dev dependency. Non-SemVer sources,
+such as npm aliases, Git sources, and local directories, use their installed package version rather
+than a range comparison. Peer lookup uses the owning package's local or hoisted copy, without relying
+on a public `package.json` export or packages outside the repository install scope.
+
+Update peer support and test dependencies together when changing compatibility. If the check fails,
+align the named manifest ranges, run `npm install`, and inspect the lockfile diff before retrying.
+A newer peer nested under a consumer does not satisfy a hoisted dependency that resolves an older
+copy from the root. If a coordinated Pi update conflicts with another workspace's peer and no
+compatible release meets the release-age policy, defer the Pi update as a group. Do not use `--force`
+or `--legacy-peer-deps` to bypass the conflict. This gate checks the current install scope; it does
+not replace independent package-install or runtime compatibility smokes.
 
 ## Toolchain upgrades and verification
 

@@ -5,7 +5,7 @@ import {
   getAgentDir,
   type ReadonlyFooterDataProvider,
 } from "@earendil-works/pi-coding-agent";
-import { getCapabilities, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { getCapabilities, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { completeStarshipArguments } from "./command-contract.js";
 import type { StarshipCommandOptions } from "./commands.js";
 import { type LoadedStarshipConfig, loadStarshipConfig, type StarshipConfig, settingsFilePath } from "./config.js";
@@ -29,12 +29,13 @@ import {
   type WorkspaceRefreshInput,
   workspaceSnapshotEqual,
 } from "./runtime/workspace.js";
-import { summarizeFooterUsage } from "./usage.js";
+import { createFooterHistoryReader, summarizeFooterUsage } from "./usage.js";
 
 const REFRESH_INTERVAL_MS = 30_000;
 const GITHUB_PR_REFRESH_INTERVAL_MS = 60_000;
 const EVENT_DEBOUNCE_MS = 250;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const EMPTY_TOKEN_TOTALS = summarizeFooterUsage([]);
 
 type StarshipCommands = typeof import("./commands.js");
 let starshipCommandsPromise: Promise<StarshipCommands> | undefined;
@@ -92,8 +93,12 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
   let sessionGeneration = 0;
   let menuController = new AbortController();
   let commandInFlight: object | undefined;
+  let chatCleanup: (() => Promise<void>) | undefined;
   let sessionOwner: ExtensionContext["sessionManager"] | undefined;
   let activeTarget: RefreshTarget | undefined;
+  let footerContext: ExtensionContext | undefined;
+  let disposeFooter: (() => void) | undefined;
+  let footerCollecting = false;
   let eventDebounceTimer: ReturnType<typeof setTimeout> | undefined;
   let githubPrRefreshTimer: ReturnType<typeof setInterval> | undefined;
   let githubPrExpiryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -165,20 +170,22 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
     clearTimeout(eventDebounceTimer);
     eventDebounceTimer = undefined;
   };
-  const isActiveTarget = (target: RefreshTarget) =>
-    activeTarget?.cwd === target.cwd &&
-    activeTarget.generation === target.generation &&
-    activeTarget.sessionManager === target.sessionManager &&
-    target.generation === sessionGeneration;
+  const isActiveTarget = (target: RefreshTarget) => activeTarget === target && target.generation === sessionGeneration;
 
   const requestRefresh = (target: RefreshTarget, reason: WorkspaceRefreshInput["reason"] = "event") => {
-    if (!loaded || !isActiveTarget(target)) return;
+    if (!loaded || isNativeFooter(loaded) || !isActiveTarget(target)) return;
     gitController.request({ cwd: target.cwd, config: loaded.config });
     workspaceController.request(workspaceInput(target.cwd, loaded.config, reason, runtime.workspace));
   };
   const scheduleRefresh = (ctx: ExtensionContext) => {
     const target = activeTarget;
-    if (!target || target.cwd !== ctx.cwd || target.sessionManager !== ctx.sessionManager) {
+    if (
+      !loaded ||
+      isNativeFooter(loaded) ||
+      !target ||
+      target.cwd !== ctx.cwd ||
+      target.sessionManager !== ctx.sessionManager
+    ) {
       return;
     }
     clearDebounce();
@@ -186,10 +193,11 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
       eventDebounceTimer = undefined;
       requestRefresh(target);
     }, EVENT_DEBOUNCE_MS);
+    eventDebounceTimer.unref();
   };
 
   function restartLocalControllers(target: RefreshTarget) {
-    if (!isActiveTarget(target)) return;
+    if (!loaded || isNativeFooter(loaded) || !isActiveTarget(target)) return;
     gitController.start(target.generation);
     workspaceController.start(target.generation);
   }
@@ -208,7 +216,7 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
   }
 
   function githubPrReachable(): boolean {
-    return Boolean(loaded && reachableModuleRequirements(loaded.config).has("github_pr"));
+    return Boolean(loaded && !isNativeFooter(loaded) && reachableModuleRequirements(loaded.config).has("github_pr"));
   }
 
   function startGithubPr(target: RefreshTarget): boolean {
@@ -252,14 +260,14 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
     githubPrExpiryTimer.unref?.();
   }
 
-  const installFooter = (ctx: ExtensionContext) => {
-    const generation = ++sessionGeneration;
-    commandInFlight = undefined;
-    sessionOwner = ctx.sessionManager;
-    previewLoaded = undefined;
-    menuController.abort(new DOMException("Starship session context replaced", "AbortError"));
-    menuController = new AbortController();
-    const target: RefreshTarget = { cwd: ctx.cwd, generation, sessionManager: ctx.sessionManager };
+  const releaseFooter = () => {
+    const context = footerContext;
+    footerContext = undefined;
+    const dispose = disposeFooter;
+    disposeFooter = undefined;
+    footerCollecting = false;
+    dispose?.();
+    activeTarget = undefined;
     clearDebounce();
     gitController.stop();
     workspaceController.stop();
@@ -270,26 +278,64 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
     runtime.renderPreview = undefined;
     runtime.inspect = undefined;
     runtime.footerWidth = undefined;
-    activeTarget = ctx.mode === "tui" ? target : undefined;
-    ctx.ui.setStatus("starship", undefined);
-    if (!activeTarget || !loaded) return;
-    gitController.start(generation);
-    workspaceController.start(generation);
-    startGithubPr(target);
+    context?.ui.setFooter(undefined);
+  };
+
+  const syncFooter = (ctx: ExtensionContext) => {
+    const current = previewLoaded ?? loaded;
+    if (ctx.mode !== "tui" || !current || isNativeFooter(current)) {
+      releaseFooter();
+      return;
+    }
+    // A preview can replace the visible footer, but only applied settings own collectors.
+    const collect = Boolean(loaded && !isNativeFooter(loaded));
+    if (activeTarget && footerCollecting === collect) return;
+    if (activeTarget) releaseFooter();
+    footerCollecting = collect;
+    const target: RefreshTarget = {
+      cwd: ctx.cwd,
+      generation: sessionGeneration,
+      sessionManager: ctx.sessionManager,
+    };
+    activeTarget = target;
+    footerContext = ctx;
+    if (collect) {
+      gitController.start(target.generation);
+      workspaceController.start(target.generation);
+      startGithubPr(target);
+    }
 
     ctx.ui.setFooter((tui, theme, footerData) => {
+      const history = createFooterHistoryReader(ctx.sessionManager);
+      let cachedConfig: StarshipConfig | undefined;
+      let requirements: ReturnType<typeof reachableModuleRequirements>;
+      const snapshotForLayout = (config: StarshipConfig) => {
+        if (cachedConfig !== config) {
+          requirements = reachableModuleRequirements(config);
+          cachedConfig = config;
+        }
+        return runtimeSnapshot(ctx, footerData, runtime, history, requirements);
+      };
       runtime.requestRender = () => tui.requestRender();
       runtime.renderPreview = (preview, width) => {
-        const snapshot = runtimeSnapshot(ctx, footerData, runtime);
+        const snapshot = snapshotForLayout(preview.config);
         return wrapFormattedStatusline(
           renderStatusline(preview.config, snapshot, width, getCapabilities().trueColor, theme.colors).ansi,
           width,
         );
       };
       runtime.inspect = (current) =>
-        inspectStatuslineModules(current.config, runtimeSnapshot(ctx, footerData, runtime), runtime.footerWidth ?? 80);
+        inspectStatuslineModules(
+          current.config,
+          runtimeSnapshot(ctx, footerData, runtime, history),
+          runtime.footerWidth ?? 80,
+        );
       const unsubscribe = footerData.onBranchChange(() => {
         if (!isActiveTarget(target)) return;
+        if (!collect) {
+          tui.requestRender();
+          return;
+        }
         runtime.git = undefined;
         restartLocalControllers(target);
         clearDebounce();
@@ -306,68 +352,78 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
             width: number;
           }
         | undefined;
-      const timer = setInterval(() => {
-        if (!isActiveTarget(target)) return;
-        clearDebounce();
-        requestRefresh(target, "periodic");
-        // Collectors publish only changed snapshots. The clock is the sole value
-        // that changes without publication; reuse the last render's session data.
-        if (!lastRender) return;
-        const clock = reachableModuleRequirements(lastRender.config).get("time");
-        const range = lastRender.config.modules.time.options.time_range;
-        if (!clock || (!clock.has("time") && (!range || range === "-"))) return;
-        const now = new Date();
-        const previous = lastRender.snapshot.now;
-        if (
-          !lastRender.config.modules.time.options.time_format &&
-          lastRender.config.modules.time.options.utc_time_offset === "local" &&
-          (!range || range === "-") &&
-          now.getHours() === previous.getHours() &&
-          now.getMinutes() === previous.getMinutes()
-        )
-          return;
-        const lines = wrapFormattedStatusline(
-          renderStatusline(
-            lastRender.config,
-            { ...lastRender.snapshot, now },
-            lastRender.width,
-            getCapabilities().trueColor,
-            theme.colors,
-          ).ansi,
-          lastRender.width,
-        );
-        const previousLines = lastRender.lines;
-        if (lines.length !== previousLines.length || lines.some((line, index) => line !== previousLines[index]))
-          tui.requestRender();
-      }, REFRESH_INTERVAL_MS);
+      const timer = collect
+        ? setInterval(() => {
+            if (!isActiveTarget(target)) return;
+            clearDebounce();
+            requestRefresh(target, "periodic");
+            // Collectors publish only changed snapshots. The clock is the sole value
+            // that changes without publication; reuse the last render's session data.
+            if (!lastRender) return;
+            const clock = reachableModuleRequirements(lastRender.config).get("time");
+            const range = lastRender.config.modules.time.options.time_range;
+            if (!clock || (!clock.has("time") && (!range || range === "-"))) return;
+            const now = new Date();
+            const previous = lastRender.snapshot.now;
+            if (
+              !lastRender.config.modules.time.options.time_format &&
+              lastRender.config.modules.time.options.utc_time_offset === "local" &&
+              (!range || range === "-") &&
+              now.getHours() === previous.getHours() &&
+              now.getMinutes() === previous.getMinutes()
+            )
+              return;
+            const lines = wrapFormattedStatusline(
+              renderStatusline(
+                lastRender.config,
+                { ...lastRender.snapshot, now },
+                lastRender.width,
+                getCapabilities().trueColor,
+                theme.colors,
+              ).ansi,
+              lastRender.width,
+            );
+            const previousLines = lastRender.lines;
+            if (lines.length !== previousLines.length || lines.some((line, index) => line !== previousLines[index]))
+              tui.requestRender();
+          }, REFRESH_INTERVAL_MS)
+        : undefined;
+      timer?.unref();
       let disposed = false;
 
+      const dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        history.clear();
+        cachedConfig = undefined;
+        lastRender = undefined;
+        unsubscribe();
+        clearInterval(timer);
+        if (isActiveTarget(target)) {
+          activeTarget = undefined;
+          footerCollecting = false;
+          clearDebounce();
+          gitController.stop();
+          workspaceController.stop();
+          stopGithubPr();
+          runtime.git = undefined;
+          runtime.workspace = undefined;
+          runtime.requestRender = undefined;
+          runtime.renderPreview = undefined;
+          runtime.inspect = undefined;
+          runtime.footerWidth = undefined;
+        }
+      };
+      disposeFooter = dispose;
       return {
-        dispose() {
-          if (disposed) return;
-          disposed = true;
-          unsubscribe();
-          clearInterval(timer);
-          if (isActiveTarget(target)) {
-            activeTarget = undefined;
-            clearDebounce();
-            gitController.stop();
-            workspaceController.stop();
-            stopGithubPr();
-            runtime.git = undefined;
-            runtime.workspace = undefined;
-            runtime.requestRender = undefined;
-            runtime.renderPreview = undefined;
-            runtime.inspect = undefined;
-            runtime.footerWidth = undefined;
-          }
-        },
+        dispose,
         invalidate() {},
         render(width: number): string[] {
+          if (disposed || !isActiveTarget(target)) return [];
           runtime.footerWidth = width;
           const current = previewLoaded ?? loaded;
           if (!current) return [];
-          const snapshot = runtimeSnapshot(ctx, footerData, runtime);
+          const snapshot = snapshotForLayout(current.config);
           const lines = wrapFormattedStatusline(
             renderStatusline(current.config, snapshot, width, getCapabilities().trueColor, theme.colors).ansi,
             width,
@@ -381,9 +437,27 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
     requestGithubPr(target);
   };
 
+  const installFooter = (ctx: ExtensionContext) => {
+    releaseFooter();
+    sessionGeneration += 1;
+    commandInFlight = undefined;
+    sessionOwner = ctx.sessionManager;
+    previewLoaded = undefined;
+    menuController.abort(new DOMException("Starship session context replaced", "AbortError"));
+    menuController = new AbortController();
+    ctx.ui.setStatus("starship", undefined);
+    syncFooter(ctx);
+  };
+
   const configPath = settingsFilePath(getAgentDir());
   const commandOptions: StarshipCommandOptions = {
     settingsPath: configPath,
+    registerChatCleanup(cleanup) {
+      chatCleanup = cleanup;
+      return () => {
+        if (chatCleanup === cleanup) chatCleanup = undefined;
+      };
+    },
     getLoaded: () => loaded ?? loadStarshipConfig(configPath),
     getLoadedRevision: () => loadedRevision,
     getInspection: () => {
@@ -395,6 +469,7 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
       return {
         signal: menuController.signal,
         isCurrent: () => generation === sessionGeneration && !menuController.signal.aborted,
+        canRestoreTerminal: () => sessionOwner !== undefined,
       };
     },
     apply(next, ctx) {
@@ -404,8 +479,10 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
       previewLoaded = undefined;
       loaded = next;
       loadedRevision += 1;
+      const previousTarget = activeTarget;
+      syncFooter(ctx);
       const target = activeTarget;
-      if (target) {
+      if (target && target === previousTarget) {
         restartLocalControllers(target);
         startGithubPr(target);
         requestRefresh(target);
@@ -416,14 +493,35 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
     preview(next, ctx) {
       if (sessionOwner !== ctx.sessionManager) return;
       previewLoaded = next;
+      syncFooter(ctx);
       refresh();
     },
-    renderPreview(preview, width) {
-      return runtime.renderPreview?.(preview, width) ?? ["Live preview is unavailable until the footer is ready."];
+    renderPreview(preview, width, ctx) {
+      if (isNativeFooter(preview)) return ["Pi built-in footer"];
+      if (runtime.renderPreview) return runtime.renderPreview(preview, width);
+      // Native mode has no custom footer provider. Render the candidate with
+      // session data only; collectors start when a custom footer is installed.
+      return wrapFormattedStatusline(
+        renderStatusline(
+          preview.config,
+          runtimeSnapshot(
+            ctx,
+            {
+              getGitBranch: () => null,
+              getExtensionStatuses: () => new Map(),
+            },
+            runtime,
+          ),
+          width,
+          getCapabilities().trueColor,
+          ctx.ui.theme.colors,
+        ).ansi,
+        width,
+      );
     },
   };
   pi.registerCommand("starship", {
-    description: "Customize or inspect the native Starship-style footer",
+    description: "Configure the footer with agent, presets, profiles, and recovery",
     getArgumentCompletions: completeStarshipArguments,
     handler: async (args, ctx) => {
       const interactive = ctx.mode === "tui" && (!args.trim() || args.trim().toLowerCase() === "settings");
@@ -463,20 +561,14 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
     refresh();
   });
 
-  pi.on("session_shutdown", (_event, ctx) => {
+  pi.on("session_shutdown", async (_event, ctx) => {
     if (sessionOwner !== ctx.sessionManager) return;
     sessionOwner = undefined;
     commandInFlight = undefined;
     previewLoaded = undefined;
     sessionGeneration += 1;
     menuController.abort(new DOMException("Starship session shut down", "AbortError"));
-    activeTarget = undefined;
-    clearDebounce();
-    gitController.stop();
-    workspaceController.stop();
-    stopGithubPr();
-    runtime.git = undefined;
-    runtime.workspace = undefined;
+    releaseFooter();
     runtime.activeTools.clear();
     runtime.isStreaming = false;
     runtime.uiPrompt = undefined;
@@ -485,8 +577,10 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
     runtime.renderPreview = undefined;
     runtime.inspect = undefined;
     runtime.footerWidth = undefined;
-    ctx.ui.setFooter(undefined);
     ctx.ui.setStatus("starship", undefined);
+    const cleanup = chatCleanup;
+    chatCleanup = undefined;
+    await cleanup?.();
   });
 
   pi.on("model_select", () => refresh());
@@ -535,6 +629,10 @@ export default function piStarship(pi: ExtensionAPI, options: PiStarshipOptions 
     scheduleRefresh(ctx);
     refresh();
   });
+}
+
+function isNativeFooter(loaded: LoadedStarshipConfig): boolean {
+  return loaded.rawDocument === undefined && loaded.diagnostics.length === 0;
 }
 
 function workspaceInput(
@@ -629,22 +727,33 @@ function safeUsername(): string {
 
 function runtimeSnapshot(
   ctx: ExtensionContext,
-  footerData: ReadonlyFooterDataProvider,
+  footerData: Pick<ReadonlyFooterDataProvider, "getGitBranch" | "getExtensionStatuses">,
   runtime: RuntimeState,
+  history = createFooterHistoryReader(ctx.sessionManager),
+  requirements?: ReturnType<typeof reachableModuleRequirements>,
 ): StarshipRuntimeSnapshot {
+  const branch =
+    !requirements || requirements.has("turn") || requirements.has("tokens_per_second")
+      ? history.branch()
+      : { turnCount: 0, tokensPerSecond: undefined };
+  const tokenTotals =
+    !requirements || requirements.has("tokens") || requirements.has("cache") || requirements.has("cost")
+      ? history.totals()
+      : EMPTY_TOKEN_TOTALS;
   return {
     cwd: ctx.cwd,
     homeDir: homedir(),
     gitRoot: runtime.git?.root,
     model: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
     thinkingLevel: runtime.thinkingLevel,
-    turnCount: userTurnCount(ctx),
+    turnCount: branch.turnCount,
     activeTools: runtime.activeTools,
     isStreaming: runtime.isStreaming,
     uiPrompt: runtime.uiPrompt,
     lastCompletedTool: runtime.lastCompletedTool,
-    contextUsage: ctx.getContextUsage() ?? undefined,
-    tokenTotals: summarizeFooterUsage(ctx.sessionManager.getEntries()),
+    contextUsage: !requirements || requirements.has("context") ? (ctx.getContextUsage() ?? undefined) : undefined,
+    tokenTotals,
+    tokensPerSecond: branch.tokensPerSecond,
     usingSubscription: isSubscriptionBacked(ctx),
     gitBranch: runtime.git?.branch?.name ?? footerData.getGitBranch(),
     gitBranchDetails: runtime.git?.branch,
@@ -660,11 +769,6 @@ function runtimeSnapshot(
   };
 }
 
-function userTurnCount(ctx: ExtensionContext): number {
-  return ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user")
-    .length;
-}
-
 function isSubscriptionBacked(ctx: ExtensionContext): boolean {
   const model = ctx.model;
   return model !== undefined && (model.provider === "kimi-coding" || ctx.modelRegistry.isUsingOAuth(model));
@@ -678,7 +782,11 @@ function formatDiagnostics(loaded: LoadedStarshipConfig): string {
 
 export function wrapFormattedStatusline(format: string, width: number): string[] {
   if (width <= 0) return [];
-  return wrapTextWithAnsi(format, width);
+  // Pi can keep a whole grapheme wider than the viewport. Bound only those
+  // residual rows; ordinary wrapping and its ANSI state remain unchanged.
+  return wrapTextWithAnsi(format, width).map((line) =>
+    visibleWidth(line) > width ? truncateToWidth(line, width, "…") : line,
+  );
 }
 
 export {

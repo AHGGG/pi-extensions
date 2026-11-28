@@ -13,7 +13,7 @@
 
 ## ⚙️ Settings
 
-Run `/plan settings` or open **Settings** from an inactive `/plan` menu to edit **Plan thinking**, **Plan policy tools**, **Plan reinjection**, **Fresh model**, **Fresh thinking**, **Export destination**, and **Plan mode shortcut**.
+Run `/plan settings` or open **Settings** from an inactive `/plan` menu to edit **Plan thinking**, **Plan policy tools**, **Plan reinjection**, **Fresh model**, **Fresh thinking**, **Export destination**, and **Plan mode shortcut**. In the terminal UI, this screen also includes **Plan pane**.
 You can also edit `$PI_CODING_AGENT_DIR/pi-plan-mode.json` (normally `~/.pi/agent/pi-plan-mode.json`) manually.
 `safeSubcommands` is JSON-only.
 The optional file is read at session start, watched for changes, and created only by an explicit Settings save or manual edit.
@@ -35,9 +35,34 @@ The shortcut is disabled when `toggleShortcut` is omitted.
     "kubectl": ["get", "apply"],
     "npm": ["run inspect-custom"]
   },
-  "toggleShortcut": "<your_key>"
+  "toggleShortcut": "<your_key>",
+  "planPane": "right"
 }
 ```
+
+### Plan pane
+
+`planPane` accepts `right` (default), `left`, `floating`, or `off`. Saves from **Plan pane** take effect immediately, including during an active Plan workflow. Valid edits to the watched user file also take effect; an invalid update does not replace the active settings.
+
+The pane opens without taking keyboard focus when a managed draft or completed plan has content. Missing, blank, or unreadable drafts do not open a pane. Existing tool errors still appear in the conversation. Read-only workflows only show completed plans. The pane closes when you end Plan mode, save the plan for later, or start implementation. RPC, print, and JSON modes do not display a pane.
+
+Press **F4** from the main editor to hide or reopen the pane. Hiding lasts across draft edits, completion, resizing, and placement changes. It resets when you start a new workflow, switch sessions or branches, or run `/reload`. Reopening starts at the top. The shortcut never overrides `off` or writes settings. If F4 already has an effective Pi binding or is the loaded **Plan mode shortcut**, Plan mode does not register it. See `/hotkeys` for registered shortcuts. A custom editor must forward Pi extension shortcuts to support F4.
+
+#### Split pane (`right` or `left`)
+
+The split pane needs a compatible Pi fullscreen layout at least 80 columns wide and 12 rows high. By default, it uses half the width after reserving one column for the divider. The pane keeps at least 24 columns and the conversation at least 48. Drag the divider with the left mouse button and release it to save the new width without taking keyboard focus.
+
+The optional `planPaneWidthRatio` stores a number greater than `0` and less than `1`, shared across both sides, projects, sessions, and restarts that use the same Pi agent directory. Set it manually (for example, `0.4` for 40%) or remove it to restore the default of `0.5`. Valid edits to the watched file apply without restarting Pi. A failed drag save restores the last confirmed width. Terminal resizing does not change the saved width.
+
+#### Floating preview (`floating`)
+
+The floating preview works in regular and fullscreen TUI. It starts near the top right and needs at least 28 columns and 10 rows. Its bounds leave four bottom screen rows clear, but it can overlap an editor that extends into the preview area. Focus stays in the main editor unless you explicitly enter adjustment. The preview waits while a Plan questionnaire is open. On Pi versions without the required overlay controls, Plan Mode shows a warning instead of an empty preview. Update Pi or choose a different layout.
+
+- In fullscreen, drag the title to move the preview or its lower-right grip to resize it. Scroll inside the preview with the mouse wheel. These actions do not take keyboard focus.
+- In either renderer, press the displayed **F10**, **F11**, or **F12** shortcut from the main editor to enter adjustment. Arrow keys move, **Shift+arrow** keys resize, and **Page Up** and **Page Down** scroll. **Escape**, **Ctrl+C**, or Pi's configured interrupt key returns to the main editor without ending Plan mode.
+- Adjustment uses the first of F10–F12 not assigned to an effective Pi binding in that mode or to the loaded **Plan mode shortcut**. Fullscreen search runs before preview keys. A search remap can take priority over those keys; if it uses Ctrl+C, adjustment is unavailable in fullscreen. Other extensions may also handle input before Plan mode.
+
+Press **F4** to close the floating preview, including during adjustment. Reopen it to reuse its last position and size for the current workflow. Geometry never uses `planPaneWidthRatio` and is not saved to disk. If Pi refuses to change renderer while an overlay is open, hide the preview before switching modes.
 
 ### Plan helper tools
 
@@ -74,7 +99,7 @@ Pi's `tool_search` can declare a tool without restarting an admitted workflow, b
 
 Allowing a custom tool trusts its effective implementation; Plan mode does not infer its side effects from arguments or annotations.
 Pi resolves tools by name, so if an extension overrides a built-in name, the effective extension tool is selected instead.
-Names `edit`, `write`, and `update_plan` stay blocked, and `bash` or `powershell` stays subject to its limited-shell policy, including nested calls and regardless of source metadata.
+The explicit tool list cannot enable `edit`, `write`, or `update_plan`. `bash` and `powershell` stay subject to their limited-shell policy, including nested calls and regardless of source metadata.
 
 A selection accepted through **Choose tools, then start…** or `/plan tools` is stored in that Pi session and takes precedence over `defaultPlanTools` when the session resumes.
 The global setting remains the policy baseline for fresh sessions and sessions without an explicit selection.
@@ -85,7 +110,7 @@ Settings saves immediately, but saved policy names and thinking apply only when 
 Pi's default selection leaves the registered built-ins `grep`, `find`, and `ls` inactive.
 Settings and `/plan tools` label these rows **inactive in Pi**, not **blocked by Plan policy**.
 Pi controls tool activation; `defaultPlanTools` only grants Plan-mode execution permission and never activates tools.
-Built-in `edit` and `write` remain policy-blocked even when active in Pi.
+Built-in `edit` and `write` are not selectable. Only eligible automatic workflows can use them for the [managed draft](./command-workflows.md#managed-markdown-drafts).
 
 Change the Pi settings used by the current session, **not** `pi-plan-mode.json`.
 For the CLI, the user file is normally `~/.pi/agent/settings.json`, or `$PI_CODING_AGENT_DIR/settings.json` when configured.

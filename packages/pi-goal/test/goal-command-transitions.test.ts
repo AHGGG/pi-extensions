@@ -10,6 +10,7 @@ import {
   registerGoal,
   registerGoalWithSettingsPath,
   requireLastGoal,
+  restoreActiveGoalForTest,
   restoreGoalForTest,
   restoreStoredGoalForTest,
   STALE_GOAL_TOOL_REASON,
@@ -18,19 +19,52 @@ import {
   startGoalForTest,
 } from "./support/goal-fixture.js";
 
-test("legacy queue commands warn affected users without replacing the goal", async () => {
+test.each(["tui", "rpc", "print", "json"] as const)(
+  "start and edit preserve the objective in %s mode",
+  async (mode) => {
+    const objective = 'Keep  "quoted text" & <tags>.\n\n1. Start here.\n\t- Keep the indentation.';
+    const editedObjective = `Don't strip JSON quotes.\r\n  ${String.raw`{"suffix":"\"value\""}`}`;
+    const { mock, ctx } = await startGoalForTest({ mode, hasUI: mode === "tui" || mode === "rpc" }, objective);
+    const command = mock.commands.get("goal");
+    assert.ok(command);
+
+    assert.equal(requireLastGoal(mock).text, objective);
+    assert.ok(
+      mock.sentUserMessages[0]?.text.includes(
+        '<goal_objective>\nKeep  "quoted text" &amp; &lt;tags&gt;.\n\n1. Start here.\n\t- Keep the indentation.\n</goal_objective>',
+      ),
+    );
+
+    await command.handler(`edit --tokens 100k ${editedObjective}`, ctx);
+
+    assert.equal(requireLastGoal(mock).text, editedObjective);
+    assert.equal(requireLastGoal(mock).tokenBudget, 100_000);
+    assert.ok(mock.sentUserMessages[1]?.text.includes(`<goal_objective>\n${editedObjective}\n</goal_objective>`));
+  },
+);
+
+test("legacy queue sessions warn on bare queue commands and accept quoted objective text", async () => {
   const legacySettingsPath = settingsPath("legacy-experimental-goals.json");
   writeFileSync(legacySettingsPath, '{"experimental":{"goals":true}}\n');
   const active = await startGoalForTest({}, "current objective", legacySettingsPath);
   const before = requireLastGoal(active.mock);
+  const command = active.mock.commands.get("goal");
+  assert.ok(command);
 
-  await active.mock.commands.get("goal")?.handler("prioritize urgent objective", active.ctx);
+  await command.handler("prioritize urgent objective", active.ctx);
 
   assert.equal(requireLastGoal(active.mock).id, before.id);
   assert.equal(requireLastGoal(active.mock).text, "current objective");
   assert.equal(active.mock.sentUserMessages.length, 1);
   assert.match(active.notifications.at(-1)?.message ?? "", /ordered goal queue has been removed/i);
   assert.match(active.notifications.at(-1)?.message ?? "", /\/goal edit/i);
+
+  const objective = '"skip" this step\n\nThen  review the docs.';
+  await command.handler(objective, active.ctx);
+
+  assert.notEqual(requireLastGoal(active.mock).id, before.id);
+  assert.equal(requireLastGoal(active.mock).text, objective);
+  assert.ok(active.mock.sentUserMessages[1]?.text.includes(`<goal_objective>\n${objective}\n</goal_objective>`));
 });
 
 test("legacy persisted queue state is inert and shows migration guidance", () => {
@@ -224,12 +258,14 @@ test("safety epochs reset on successful resume and active edit", async () => {
     safetyPauseCause: undefined,
   });
 
-  const edited = await startGoalForTest();
-  const activeGoal = requireLastGoal(edited.mock);
-  activeGoal.automaticModelTurns = 8;
-  activeGoal.toolFreeRepeatCount = 2;
-  activeGoal.lastToolFreeOutputFingerprint = "b".repeat(64);
-  edited.mock.entries.push({ customType: "goal-state", data: { goal: activeGoal } });
+  const editSafety = {
+    automaticModelTurns: 8,
+    toolFreeRepeatCount: 2,
+    lastToolFreeOutputFingerprint: "b".repeat(64),
+    safetyPauseCause: undefined,
+  };
+  const edited = restoreActiveGoalForTest(editSafety);
+  assert.deepEqual(pickSafetyState(requireLastGoal(edited.mock)), editSafety);
   await edited.mock.commands.get("goal")?.handler("edit revised objective", edited.ctx);
   assert.deepEqual(pickSafetyState(requireLastGoal(edited.mock)), {
     automaticModelTurns: 8,
@@ -345,18 +381,28 @@ test("direct active input resets safety and reclassifies an in-flight automatic 
 });
 
 test("busy active edit claims ownership and resets safety only when its queued run starts", async () => {
-  const branch = [assistantUsageEntry({ totalTokens: 100 })];
-  const edited = await startGoalForTest(
-    { sessionManager: { getBranch: () => branch, getEntries: () => branch } },
-    "finish",
+  const edited = restoreActiveGoalForTest(
+    {
+      automaticModelTurns: 2,
+      toolFreeRepeatCount: 2,
+      lastToolFreeOutputFingerprint: "e".repeat(64),
+      baselineTokens: 100,
+    },
+    {},
     LOW_LIMITS_SETTINGS_PATH,
   );
-  const kickoff = edited.mock.sentUserMessages.at(-1)?.text ?? "";
-  edited.mock.events.get("before_agent_start")?.[0]?.({ prompt: kickoff, systemPrompt: "base" }, edited.ctx);
+  const branch = edited.branch;
+  branch.push(assistantUsageEntry({ totalTokens: 100 }));
+  await edited.mock.events.get("agent_end")?.[0]?.(
+    { messages: [{ role: "assistant", stopReason: "stop", content: [] }] },
+    edited.ctx,
+  );
+  await edited.mock.events.get("agent_settled")?.[0]?.({}, edited.ctx);
+  const continuation = edited.mock.sentUserMessages.at(-1)?.text ?? "";
+  edited.mock.events.get("before_agent_start")?.[0]?.({ prompt: continuation, systemPrompt: "base" }, edited.ctx);
   const previous = requireLastGoal(edited.mock);
-  previous.automaticModelTurns = 2;
-  previous.toolFreeRepeatCount = 2;
-  previous.lastToolFreeOutputFingerprint = "e".repeat(64);
+  assert.equal(previous.automaticModelTurns, 2);
+  assert.equal(previous.toolFreeRepeatCount, 2);
 
   await edited.mock.commands.get("goal")?.handler("edit busy replacement", edited.ctx);
   const candidate = requireLastGoal(edited.mock);

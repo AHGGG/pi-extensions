@@ -5,7 +5,7 @@ import { combineSignals } from "../sync/signals.js";
 import { errorMessage } from "../sync/sync-errors.js";
 import type { SyncLoaders } from "../sync/sync-loaders.js";
 import { formatRemoteSelectionMismatch } from "../sync/sync-policy.js";
-import type { RunRouteResult } from "../ui/cancellable-operation.js";
+import type { DirectionalIntent, RunRouteResult } from "../ui/cancellable-operation.js";
 import {
   observationMatchesConfig,
   type SyncAttentionController,
@@ -23,8 +23,14 @@ export async function handleCommand(
   loaders: SyncLoaders,
   attention: SyncAttentionController,
   onExplicitSync?: (setup?: string) => void,
+  needsDaemonRecovery?: () => boolean,
 ) {
-  await reconcileObservation(attention, sessionSignal);
+  const args = splitArgs(rawArgs);
+  if (args[0] === "daemon" && args[1] === "recover") {
+    await executeCommand(rawArgs, ctx, sessionSignal, loaders);
+    return;
+  }
+  if (!needsDaemonRecovery?.()) await reconcileObservation(attention, sessionSignal);
   if (sessionSignal.aborted) return;
   const run = (
     route: string,
@@ -33,6 +39,7 @@ export async function handleCommand(
     target?: string,
     onDialog?: (active: boolean) => void,
     retryRefusal = false,
+    directional?: DirectionalIntent,
   ) => {
     const [command, ...args] = splitArgs(route);
     if (command === "sync" && !retryRefusal) {
@@ -53,13 +60,16 @@ export async function handleCommand(
       target,
       onDialog,
       retryRefusal,
+      directional,
     );
   };
   if (!rawArgs.trim()) {
+    attention.expand();
     try {
       const { showSyncManager } = await import("../ui/manager-ui.js");
       if (sessionSignal.aborted) return;
       await showSyncManager(ctx, run, sessionSignal, {
+        needsDaemonRecovery,
         getAttention: () => attention.current(),
         getObservation: () => attention.observation(),
         onObservationInvalidated: () => attention.clearObservation(),
@@ -72,11 +82,13 @@ export async function handleCommand(
       setSyncStatus(ctx, undefined);
       ctx.ui.notify(errorMessage(error), "error");
     }
+    if (sessionSignal.aborted || needsDaemonRecovery?.()) return;
     await reconcileObservation(attention, sessionSignal);
     if (!sessionSignal.aborted) await attention.publish(ctx, sessionSignal);
     return;
   }
   const result = await run(rawArgs);
+  if (sessionSignal.aborted || needsDaemonRecovery?.()) return;
   if (result.kind === "decision-required") {
     ctx.ui.notify(result.decision.directMessage, "error");
   } else if (result.kind === "remote-selection-required") {

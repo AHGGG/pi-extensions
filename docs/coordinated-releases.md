@@ -8,44 +8,60 @@ Add a Changeset for Kit and each consumer that adopts the API. The consumer must
 
 Run the existing `version-packages` command only in the normal versioning workflow or a disposable fixture. It changes versions, changelogs, and the lockfile. The lockfile command resolves an unpublished Kit through its local workspace, not the registry. The separate Docker smoke manifest and lockfile are not part of root workspace version propagation.
 
+### Pi Sync and the daemon
+
+Pi Sync builds after the local daemon workspace and embeds that build in its npm tarball. Its daemon `devDependencies` entry is a local build edge, not a registry publication edge. A daemon-only release does not update a packed Pi Sync version. Add an explicit `@narumitw/pi-sync` Changeset whenever Pi Sync needs to adopt a daemon build, including security or correctness fixes. Confirm the selected daemon version is in the build range. Changesets can update that range without bumping Pi Sync, so a range update alone does not ship a new embedded build. Use a separate Changeset when standalone behavior changes; both packages can ship in the same batch without a daemon-first registry requirement for Pi Sync.
+
+Kit remains an ordinary Pi Sync runtime dependency at the existing floor. Keep Kit-first publication when both packages ship together, and verify the exact Kit registry artifact before publishing Pi Sync even when Kit was already published. See the [embedded-daemon decision](adr/0009-pi-sync-ship-daemon-in-package.md) and [build requirements](runtime-builder.md#pi-syncs-embedded-daemon).
+
 ## Publication
 
-The existing pack job builds immutable tarballs and records their SHA256 hashes in the publish-plan artifact. The publish job downloads that artifact and passes its path to `scripts/publish-coordinated-packages.mjs` through the pinned Changesets publish Action's custom-script input. The Action still owns GitHub tags, releases, and publication outputs.
+The `pack` job builds tarballs once and records their SHA-256 hashes in `publish-plan.json`. Each later job downloads that same packed artifact by ID and validates the entire plan and every local tarball before selecting a stage. The guard copies the exact selected bytes and release entries into temporary chunk directories for native `changeset publish`; it does not rebuild or repack them.
 
-The helper validates plan entries, artifact paths and hashes, and packed manifest identities and runtime dependencies against the checkout before publishing. It uses the real Changesets CLI in artifact mode, isolates Kit first, then retains the remaining dependency chunks. Kit must not itself depend on another workspace. This restriction prevents Kit-first ordering from violating a prerequisite.
+The guard takes `npm run publish-packages -- --from-pack-dir DIRECTORY` with one optional `--stage`:
 
-Each public entry is checked against the registry before publication. An existing version is reused only after its tarball matches the packed SHA256. For non-Kit release artifacts, verification downloads the exact registry-reported HTTP(S) tarball URL and requires the planned identity and hash; this avoids age-based version selection for immutable release bytes without adding an age exception for consumer packages or their dependencies. Embedded URL credentials are rejected. The helper then invokes native tag-only handling to recover a missing tag without republishing the version. After a successful native publish call, it downloads and verifies the published bytes and repeats tag-only handling to cover an already-published race that native Changesets otherwise skips without a report event.
+| Stage | Behavior |
+| --- | --- |
+| `prerequisites` | Publish every planned entry required by another planned entry, including tag-only entries. Preserve dependency order and verify any required registry artifacts before each dependent chunk. |
+| `verify-registry` | Verify the distinct runtime dependencies of all remaining entries. Never invoke native publish. If nothing requires verification, make no registry requests. |
+| `remaining` | Recheck those same dependencies, then publish the rest of the plan, including unrelated entries. No remaining entry depends on another remaining entry. |
+| No stage | Verify and publish the full plan in dependency-ordered chunks, as before. |
 
-Before publishing a consumer, the helper resolves its ordinary runtime Kit ranges to the local Kit version when compatible, or to an accepted minimum version for an older range. Unsupported or conflicting ranges fail closed. Kit downloads use a new empty npm cache for each attempt, so a cached tarball cannot establish registry readiness. The check makes at most six download attempts with two-second retry intervals and ten-second deadlines for each metadata or download subprocess. Authentication errors stop immediately; subprocess failures, timeouts, and cancellation also stop rather than proceeding.
+A Kit-only plan publishes Kit in `remaining` without a registry wait unless Kit itself requires an internal runtime artifact. A consumer-only plan still verifies Kit, even though `prerequisites` is empty.
 
-When Kit is in the artifact, downloaded bytes must match its recorded hash. In a consumer-only batch or a fresh workflow retry whose plan omits already-published Kit, the check establishes exact-version availability only; it has no Kit reference tarball to compare. Such a batch does not republish or retag Kit.
+The guard uses the installed Changesets public runtime dependency graph, including workspace paths, peer and optional dependencies, and native field precedence. Development dependencies do not add ordering edges. Cycles and runtime references to the private workspace root are rejected. No package-specific ordering rule is used.
+
+Before a dependent chunk, the guard queries each required internal dependency by exact name and version, downloads its registry tarball, and verifies the strongest supported Subresource Integrity (SRI) hash. When that dependency has a tarball in the packed plan, the registry bytes must also match its recorded SHA256 hash. Dependencies omitted from a retry plan, or represented by a tag-only entry, still require exact registry metadata and a verified download; they have no local packed hash to compare. A successful publish exit is not evidence of artifact availability.
+
+The read-only gate has a five-minute budget per exact dependency version and waits up to five seconds between attempts. Publishing stages (and the unsplit command) retain the 30-second budget with waits up to two seconds. The final short check protects direct invocations and final-job-only reruns from publishing against stale gate results. Metadata queries, tarball fetches, body reads, and retry waits share the applicable monotonic budget. Expiry cancels registry I/O and blocks consumers, including when an operation reports success after the deadline.
+
+Retryable failures are npm or HTTP 404, 408, 429, and 5xx responses, recognized connection errors, and timeouts while budget remains. Authentication failures, unknown errors, malformed or incorrect metadata, invalid URLs, redirects, and hash failures stop immediately. Registry subprocesses receive SIGTERM on cancellation, then SIGKILL after a separate one-second termination grace if needed; the guard waits for closure before removing staging. During registry verification, SIGINT and SIGTERM cancel owned work and wait for cleanup before the CLI re-raises the original signal. Native Changesets publication keeps normal signal handling, has no registry deadline, and is never retried by the guard. See [registry diagnostics](publish-registry-diagnostics.md) for safe failure output and cleanup limits.
+
+Neither budget guarantees registry propagation. Downloads must be readable through HTTP(S); the guard rejects URLs with credentials and does not add credentials to artifact requests. The guard rejects duplicate or ambiguous packed-directory and stage options. Other arguments pass to the native CLI unchanged for publishing; the read-only stage rejects them. Native npm authentication, provenance, tag creation, and append-only `CHANGESETS_OUTPUT` reporting remain with Changesets; both publishing jobs use the pinned Action to push tags, create GitHub releases, and report tracked publications.
 
 The exact Kit release-age exception in `.npmrc` permits fresh registry resolution without weakening the three-day rule for third-party dependencies or strict install-script review. That exception does not change external users' policies.
 
 ## Failure and recovery
 
-A publication, registry-state, integrity, or readiness failure stops all later chunks, including unrelated packages. Native Changesets can finish concurrent peers in a reached chunk before reporting failure. Successful publications already reported by the CLI remain in the shared `CHANGESETS_OUTPUT` file; the Action processes those events before it reports the non-zero script result.
+A native publication failure or artifact-verification failure stops later chunks. Changesets can finish concurrent peers in a reached chunk before reporting failure. Successful publications reported by the CLI remain in `CHANGESETS_OUTPUT` for the Action to process. The guard retries only temporary registry availability failures; it does not retry native publication or bypass artifact checks.
 
-Retry through the approved release workflow after inspecting the registry state and failed step. Replaying the same packed artifact compares already-published bytes before tag recovery and does not publish those versions again. A new workflow plan normally omits versions already visible in registry metadata. Never overwrite or reuse a published version for changed contents; prepare a corrective version instead.
+For a temporary gate failure, **Re-run failed jobs** reuses the original packed artifact without republishing successful prerequisites. After a native publication failure, inspect registry versions and the failed step before replaying the job. A replay can submit already-published versions from its immutable plan; it cannot overwrite them. An approved fresh run normally omits versions already visible in registry metadata and still checks required artifacts. See the [release recovery matrix](release-workflow.md#failures-and-recovery).
 
 Native Action recovery has limits. Existing local or remote tags do not emit new publication events, so replay does not repair a missing GitHub release for an existing tag. GitHub tag-push failures can produce warnings, and GitHub release-creation errors can prevent Action outputs and the summary from being set even when npm publication succeeded. Inspect registry versions, tags, GitHub releases, and logs before recovery; an empty summary is not proof that nothing was published. Repair external tags or releases only with explicit approval.
 
-The helper releases temporary artifacts and caches on success or failure, cancels retry delays on shutdown, and terminates owned subprocess groups on cancellation or timeout. No publish, tag, or workflow-dispatch command is part of local validation.
+## Verification
 
-## Verification and implementation evidence
-
-The workflow pins the Actions revisions; `package.json` and the lockfile define the Changesets CLI version. The implementation audit inspected the pinned Action's `src/publish/index.ts`, `src/run.ts`, and `publish/action.yml`, and the installed CLI's `publish.mjs`, `getPublishPlan.mjs`, `gitTags.mjs`, `usingCtx.mjs`, and dependency-graph implementation.
-
-The audited branches are fresh registry planning versus artifact replay; ordinary dependency edges versus workspace-only filtering; non-interactive chunk success, ordinary failure, authentication failure, and already-published races; native tag creation versus existing tags; and the Action's default command versus custom script, valid report processing after non-zero exit, and release/output errors. Native artifact publication does not verify recorded hashes or wait for registry availability, which is why the helper owns those checks.
-
-Focused offline tests use the real Changesets version, publish-plan, and artifact publish entrypoints. Publication fixtures replace npm and git with fail-closed executables, publish only to fixture state, and record native report events without creating Git refs. They cover ordering, partial failures, delayed and unavailable artifacts, mismatched bytes, retry and stale-plan races, malformed artifacts, cancellation, and workflow wiring. Mock-registry install tests cover the exact Kit age exception and unchanged third-party/script protections.
+The workflow pins the Actions revisions; `package.json` and the lockfile define the Changesets CLI version. Deterministic tests cover stage selection, version propagation, exact hashes, both deadlines, cancellation, and the job graph. The installed-CLI fixture uses npm and Git shims and a loopback registry to check that a gate retry neither rebuilds nor invokes the publisher, that the final stage rechecks before writing, and that a native failure preserves partial reports without repairing missing tags on replay. Mock-registry install tests cover the exact Kit age exception and unchanged third-party/script protections.
 
 Run the focused tests, then both repository gates:
 
 ```bash
-npm exec -- vitest run test/changesets-release.test.ts test/changesets-versioning.test.ts test/coordinated-publish.test.ts test/dependency-installation.test.ts test/install-policy-wiring.test.ts
+npm exec -- vitest run test/changesets-{release,versioning}.test.ts \
+  test/publish-{workflow,command}.test.ts test/packed-publish-{guard,stages,deadline,native}.test.ts \
+  test/{pi-sync-daemon-release,dependency-installation,install-policy-wiring}.test.ts
+actionlint .github/workflows/publish.yml
 npm run check
 npm test
 ```
 
-Production npm authentication, GitHub OIDC publication, registry propagation, and GitHub tag/release creation remain unverified until a separately approved live release. Do not dispatch a release workflow to validate a tooling pull request.
+Hosted reuse of the original packed artifact across attempts, production npm propagation, OIDC provenance, and GitHub tag/release writes remain unverified until a separately approved live release. Do not dispatch a release workflow to validate a tooling pull request.

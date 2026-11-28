@@ -2,9 +2,11 @@
 // separating that security boundary would duplicate request and redaction policy across providers.
 import { randomBytes } from "node:crypto";
 import { type ExtensionContext, readStoredCredential } from "@earendil-works/pi-coding-agent";
+import { resolveAnthropicUsageAuth } from "./anthropic-auth.js";
 import { createUsageAuthGuard, type UsageAuthLifecycle } from "./auth-resolution-guard.js";
 import { abortError, errorMessage, fingerprintResolvedAuth, redactUsageError } from "./core.js";
 import { fallbackOAuthCredentialCandidates, type OAuthCredentialCandidateReader } from "./oauth-credential-source.js";
+import { type AnthropicUsagePayload, normalizeAnthropicUsagePayload } from "./providers/anthropic.js";
 import { normalizeBasetenBillingUsagePayload } from "./providers/baseten.js";
 import { normalizeCodexBackendPayload } from "./providers/codex.js";
 import { commandCodeOrgId, normalizeCommandCodeUsagePayload } from "./providers/command-code.js";
@@ -13,6 +15,11 @@ import { createFireworksAdapter } from "./providers/fireworks.js";
 import { normalizeGitHubCopilotUsagePayload } from "./providers/github-copilot.js";
 import { normalizeKimiCodingUsagePayload } from "./providers/kimi-coding.js";
 import { type MiniMaxProviderId, miniMaxUsageKind, normalizeMiniMaxUsagePayload } from "./providers/minimax.js";
+import {
+  type MistralBudgetPayload,
+  type MistralSubscriptionPayload,
+  normalizeMistralBillingPayload,
+} from "./providers/mistral.js";
 import { normalizeMoonshotBalancePayload } from "./providers/moonshot.js";
 import {
   OPENAI_CHATGPT_ADAPTER,
@@ -55,6 +62,7 @@ import type {
 } from "./types.js";
 import { resolveUsageTarget } from "./usage-targets.js";
 
+const ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const BASETEN_BILLING_USAGE_URL = "https://api.baseten.co/v1/billing/usage_summary";
 const BASETEN_USAGE_WINDOW_DAYS = 30;
 const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
@@ -78,6 +86,9 @@ const MOONSHOT_BALANCE_URLS = Object.freeze({
   "moonshotai-cn": "https://api.moonshot.cn/v1/users/me/balance",
 });
 const SHARED_MOONSHOT_ENV_VAR = "MOONSHOT_API_KEY";
+const MISTRAL_SUBSCRIPTION_URL = "https://api.mistral.ai/v1/billing/subscription";
+const MISTRAL_BUDGET_URL = "https://api.mistral.ai/v1/billing/budget";
+const MISTRAL_BUDGET_REVALIDATION_RESERVE_MS = 1_000;
 const XAI_USER_URL = "https://cli-chat-proxy.grok.com/v1/user?include=subscription";
 const XAI_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const XAI_CLIENT_HEADERS = Object.freeze({
@@ -91,6 +102,29 @@ const MAX_ERROR_BODY_BYTES = 4 * 1024;
 export const AUTH_FINGERPRINT_SALT = randomBytes(32);
 
 export const SUPPORTED_ADAPTERS: readonly UsageProviderAdapter[] = [
+  {
+    id: "anthropic",
+    displayName: "Anthropic",
+    semantics: { kind: "consumer-subscription", label: "Claude extra-usage spending limit" },
+    invalidateCacheOnFailure: true,
+    async query(auth, signal, timeoutMs, guard) {
+      if (!guard) throw new Error("Claude extra usage requires request-boundary revalidation.");
+      const startedAt = Date.now();
+      await guard();
+      signal.throwIfAborted();
+      const payload = await fetchProviderJson(
+        ANTHROPIC_USAGE_URL,
+        auth,
+        signal,
+        remainingTimeout(timeoutMs, startedAt, "fetching Claude extra usage"),
+        "Claude extra-usage endpoint",
+        { redirect: "error" },
+      );
+      await guard();
+      signal.throwIfAborted();
+      return normalizeAnthropicUsagePayload(payload as AnthropicUsagePayload, Date.now());
+    },
+  },
   {
     id: "baseten",
     displayName: "Baseten",
@@ -332,6 +366,38 @@ export const SUPPORTED_ADAPTERS: readonly UsageProviderAdapter[] = [
       return queryZaiUsage("zai-coding-cn", "Z.AI Coding CN", auth, signal, timeoutMs, guard);
     },
   },
+  {
+    id: "mistral",
+    displayName: "Mistral",
+    semantics: { kind: "api-key", label: "Mistral monthly allowance" },
+    async query(auth, signal, timeoutMs, guard) {
+      if (!guard) throw new Error("Mistral usage requires request-boundary revalidation.");
+      const startedAt = Date.now();
+      await guard();
+      const subscription = (await fetchProviderJson(
+        MISTRAL_SUBSCRIPTION_URL,
+        auth,
+        signal,
+        remainingTimeout(timeoutMs, startedAt, "fetching the Mistral subscription"),
+        "Mistral billing subscription endpoint",
+        { redirect: "error" },
+      )) as MistralSubscriptionPayload;
+      await guard();
+      const budgetRemainingMs = timeoutMs - (Date.now() - startedAt);
+      const budget =
+        budgetRemainingMs > MISTRAL_BUDGET_REVALIDATION_RESERVE_MS
+          ? await fetchMistralBudgetOptional(
+              MISTRAL_BUDGET_URL,
+              auth,
+              signal,
+              budgetRemainingMs - MISTRAL_BUDGET_REVALIDATION_RESERVE_MS,
+            )
+          : undefined;
+      await guard();
+      if (signal.aborted) throw abortError();
+      return normalizeMistralBillingPayload(subscription, budget as MistralBudgetPayload | undefined, Date.now());
+    },
+  },
 ];
 
 // Reviewed contract pins:
@@ -415,53 +481,110 @@ export async function resolveUsageAuth(
 ): Promise<ResolvedUsageAuth | undefined> {
   const guard = createUsageAuthGuard(options);
   guard.check();
-  if (ctx.model?.provider === adapter.id && !hasOfficialOrigin(ctx.model, adapter.id)) {
+  const selectedModel = ctx.model?.provider === adapter.id ? ctx.model : undefined;
+  // Pi's virtual catalog entries use this API marker and an empty URL. The predicate
+  // is characterized against real registration; Pi does not export its own helper.
+  const virtualModel =
+    (adapter.id === "zai" || adapter.id === "zai-coding-cn") &&
+    selectedModel?.api === "pi-virtual" &&
+    selectedModel.baseUrl === ""
+      ? selectedModel
+      : undefined;
+  const checkVirtualSelection = () => {
+    if (
+      virtualModel &&
+      (ctx.model !== virtualModel ||
+        ctx.modelRegistry.find(adapter.id, virtualModel.id) !== virtualModel ||
+        virtualModel.api !== "pi-virtual" ||
+        virtualModel.baseUrl !== "")
+    ) {
+      throw abortError();
+    }
+  };
+  checkVirtualSelection();
+  if (selectedModel && !virtualModel && !hasOfficialOrigin(selectedModel, adapter.id)) {
     throw new Error(
       `${adapter.displayName} usage cannot send a custom provider base URL credential to the official usage endpoint.`,
     );
   }
 
-  const model = candidateModels(ctx, adapter.id).find((candidate) => hasOfficialOrigin(candidate, adapter.id));
+  let model =
+    virtualModel ?? candidateModels(ctx, adapter.id).find((candidate) => hasOfficialOrigin(candidate, adapter.id));
   if (!model) return undefined;
-  if (
-    ["github-copilot", "openai", "xai"].includes(adapter.id) &&
-    candidateReader?.waitUntilReady &&
-    !(await guard.wait(() => candidateReader.waitUntilReady?.(ctx, adapter.id)))
-  ) {
+  // Pending activation can replace runtime keys or headers even without an OAuth credential offer.
+  if (candidateReader?.waitUntilReady && !(await guard.wait(() => candidateReader.waitUntilReady?.(ctx, adapter.id)))) {
     throw new Error(`${adapter.displayName} OAuth credential readiness failed closed.`);
   }
+  checkVirtualSelection();
   // SAFETY: Pi exposes the required auth methods at runtime, and checks below narrow them before use.
   const registry = ctx.modelRegistry as unknown as UsageAuthRegistry;
   const provider = registry.getProvider?.(adapter.id);
+  const providerBaseUrl = provider?.baseUrl;
+  if (virtualModel) {
+    if (!providerBaseUrl || !hasOfficialUrlOrigin(providerBaseUrl, adapter.id)) {
+      throw new Error(`${adapter.displayName} virtual-model usage requires a verified official provider origin.`);
+    }
+    // Query the listing provider's account, not a guessed or executable router target.
+    // This usage-local clone supplies the monitor URL without changing Pi's selection.
+    model = { ...virtualModel, baseUrl: providerBaseUrl };
+  }
   if (provider?.baseUrl && !hasOfficialUrlOrigin(provider.baseUrl, adapter.id)) {
     throw new Error(
       `${adapter.displayName} usage cannot send an overridden provider credential to the official usage endpoint.`,
     );
   }
+  // Pi can include provider response text in OAuth errors before a candidate is available
+  // for redaction. Anthropic failures use a fixed message instead of echoing that text.
+  const readRuntimeAuth = async <T>(operation: () => T | Promise<T>): Promise<T> => {
+    try {
+      return await guard.wait(operation);
+    } catch (error) {
+      guard.check();
+      if (adapter.id !== "anthropic") throw error;
+      throw Object.assign(
+        new Error("Anthropic runtime authentication could not be resolved; retry /login anthropic."),
+        {
+          name: error instanceof Error && error.name === "TimeoutError" ? "TimeoutError" : "Error",
+        },
+      );
+    }
+  };
   let modelAuth: RequestAuth | undefined;
-  const currentModel = ctx.model?.provider === adapter.id ? ctx.model : undefined;
+  // Virtual model auth can contain unrelated model-specific Authorization overrides.
+  // Only provider auth is meaningful for this provider-scoped quota request.
+  const currentModel = !virtualModel && ctx.model?.provider === adapter.id ? ctx.model : undefined;
   const resolveCurrentModelAuth = async (): Promise<RequestAuth | undefined> => {
     if (!currentModel || typeof registry.getApiKeyAndHeaders !== "function") return undefined;
-    const result = await guard.wait(() => registry.getApiKeyAndHeaders?.(currentModel));
+    const result = await readRuntimeAuth(() => registry.getApiKeyAndHeaders?.(currentModel));
     if (!result) return undefined;
-    if (!result.ok) throw new Error(redactUsageError(result.error));
+    if (!result.ok)
+      throw new Error(
+        adapter.id === "anthropic"
+          ? "Anthropic model authentication could not be resolved."
+          : redactUsageError(result.error),
+      );
     // Native plan status must inspect explicit empty/null Authorization overrides, not fall
     // back to provider OAuth when the selected model removes or replaces its authorization.
-    return adapter.id === "openai" || authorizationFrom(result) ? result : undefined;
+    return adapter.id === "openai" || adapter.id === "anthropic" || authorizationFrom(result) ? result : undefined;
   };
-  const resolveSelectedAuthLast = ["deepseek", "minimax", "minimax-cn", "openai"].includes(adapter.id);
-  if (!resolveSelectedAuthLast) modelAuth = await guard.wait(resolveCurrentModelAuth);
+  const resolveSelectedAuthLast = ["anthropic", "deepseek", "minimax", "minimax-cn", "openai"].includes(adapter.id);
+  if (!virtualModel && !resolveSelectedAuthLast) modelAuth = await guard.wait(resolveCurrentModelAuth);
   if (typeof registry.getProviderAuth !== "function") {
     throw new Error("pi-usage requires Pi 0.81.0 or newer to validate resolved provider auth.");
   }
   if (!moonshotProviderAuthIsAllowed(ctx, adapter.id)) return undefined;
-  const providerResult = await guard.wait(() => registry.getProviderAuth?.(adapter.id));
+  const providerResult = await readRuntimeAuth(() => registry.getProviderAuth?.(adapter.id));
+  checkVirtualSelection();
+  if (virtualModel && (registry.getProvider?.(adapter.id) !== provider || provider?.baseUrl !== providerBaseUrl)) {
+    throw abortError();
+  }
   if (!moonshotProviderAuthIsAllowed(ctx, adapter.id)) return undefined;
   if (providerResult?.auth.baseUrl && !hasOfficialUrlOrigin(providerResult.auth.baseUrl, adapter.id)) {
     throw new Error(
       `${adapter.displayName} usage cannot send a proxy-resolved credential to the official usage endpoint.`,
     );
   }
+  if (virtualModel && providerResult?.auth.baseUrl) model = { ...model, baseUrl: providerResult.auth.baseUrl };
   // Providers with credential-change retries read selected-model auth last so a rotation during
   // provider-origin validation cannot leave the earlier credential queued for the usage request.
   if (resolveSelectedAuthLast) modelAuth = await guard.wait(resolveCurrentModelAuth);
@@ -476,7 +599,9 @@ export async function resolveUsageAuth(
     const preservedAuth = { ...(providerResult?.auth ?? auth) };
     const env = providerResult?.env ?? modelAuth?.env;
     const source = providerResult?.source;
-    const effectiveBaseUrl = modelAuth?.baseUrl ?? providerResult?.auth.baseUrl ?? provider?.baseUrl ?? model.baseUrl;
+    const effectiveBaseUrl = virtualModel
+      ? model.baseUrl
+      : (modelAuth?.baseUrl ?? providerResult?.auth.baseUrl ?? provider?.baseUrl ?? model.baseUrl);
     const redactionInputs = [
       preservedAuth.apiKey,
       ...Object.values(preservedAuth.headers ?? {}),
@@ -504,6 +629,18 @@ export async function resolveUsageAuth(
       ),
     };
   };
+  if (adapter.id === "anthropic") {
+    if (!providerResult) return undefined;
+    const offered = await guard.wait(() =>
+      candidateReader
+        ? candidateReader(ctx, adapter.id)
+        : fallbackOAuthCredentialCandidates(adapter.id, credentialReader),
+    );
+    if (!offered.ok) throw new Error("Anthropic OAuth credential discovery failed closed.");
+    return finalize(
+      resolveAnthropicUsageAuth(auth, providerResult.auth, model, offered.candidates, currentModel?.headers),
+    );
+  }
   if (adapter.id === "openai") {
     // Pi can return empty compatibility model auth without any provider credential.
     if (!providerResult) return undefined;
@@ -1008,6 +1145,7 @@ function hasOfficialUrlOrigin(value: string, providerId: string): boolean {
     if (providerId === "baseten") {
       return ["https://inference.baseten.co", "https://api.baseten.co"].includes(url.origin);
     }
+    if (providerId === "anthropic") return url.origin === "https://api.anthropic.com";
     if (providerId === "openai") return url.origin === "https://api.openai.com";
     if (providerId === "openai-codex") return url.origin === "https://chatgpt.com";
     if (providerId === "command-code") return url.origin === COMMAND_CODE_API_ORIGIN;
@@ -1019,6 +1157,7 @@ function hasOfficialUrlOrigin(value: string, providerId: string): boolean {
     if (providerId === "kimi-coding") return url.origin === "https://api.kimi.com";
     if (providerId === "minimax") return url.origin === "https://api.minimax.io";
     if (providerId === "minimax-cn") return url.origin === "https://api.minimaxi.com";
+    if (providerId === "mistral") return url.origin === "https://api.mistral.ai";
     if (providerId === "moonshotai") return url.origin === "https://api.moonshot.ai";
     if (providerId === "moonshotai-cn") return url.origin === "https://api.moonshot.cn";
     if (providerId === "xai") return url.origin === "https://api.x.ai";
@@ -1197,6 +1336,27 @@ async function fetchCommandCodeOptional(
   if (timeoutMs <= 0) return undefined;
   try {
     const payload = await fetchProviderJson(url, auth, signal, timeoutMs, description, { redirect: "error" });
+    if (signal.aborted) throw abortError();
+    return payload;
+  } catch (error) {
+    if (signal.aborted) throw abortError();
+    if (isAbortError(error) || isStaleExtensionContextError(error)) throw error;
+    return undefined;
+  }
+}
+
+async function fetchMistralBudgetOptional(
+  url: string,
+  auth: ResolvedUsageAuth,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<Record<string, unknown> | undefined> {
+  if (signal.aborted) throw abortError();
+  if (timeoutMs <= 0) return undefined;
+  try {
+    const payload = await fetchProviderJson(url, auth, signal, timeoutMs, "Mistral billing budget endpoint", {
+      redirect: "error",
+    });
     if (signal.aborted) throw abortError();
     return payload;
   } catch (error) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -24,7 +24,7 @@ let project: string;
 let external: string;
 
 beforeEach(() => {
-  root = mkdtempSync(path.join(os.tmpdir(), "pi-subagents-resources-"));
+  root = mkdtempSync(path.join(realpathSync(os.tmpdir()), "pi-subagents-resources-"));
   project = path.join(root, "project");
   external = path.join(root, "external");
   mkdirSync(project);
@@ -248,6 +248,18 @@ test("ties selected extension tools to their resolved entrypoints", async () => 
   );
 });
 
+test("rejects an attachment name already selected as a dynamically resolved core tool", async () => {
+  const extension = path.join(project, "overlap.ts");
+  writeFileSync(extension, "export default () => {};\n");
+  await assert.rejects(
+    resolveResourceAttachments(
+      { extensions: [{ path: extension, tools: ["future_tool"] }] },
+      { cwd: project, projectTrusted: true, coreTools: ["future_tool"] },
+    ),
+    /both a core and an extension tool/u,
+  );
+});
+
 test("matches Pi's tool source for a package entrypoint outside its root", async () => {
   const packageDirectory = path.join(external, "package-with-external-entry");
   const entrypoint = path.join(external, "outside.js");
@@ -314,7 +326,7 @@ test("attests a shared extension entrypoint using Pi's first lexical alias", asy
   assert.deepEqual(resolved.toolSources, { alias_tool: [toolSourceId(owner)] });
 });
 
-test("bounds and cancels attachment directory preflight", async () => {
+test("bounds the number of entries in skill attachment directories", async () => {
   const wideDirectory = path.join(external, "wide-directory");
   mkdirSync(wideDirectory);
   for (let index = 0; index <= MAX_SKILL_SCAN_ENTRIES; index++) {
@@ -325,7 +337,9 @@ test("bounds and cancels attachment directory preflight", async () => {
       resolveResourceAttachments({ skills: [wideDirectory] }, { cwd: project, projectTrusted: true, coreTools: [] }),
     /skill attachment exceeds traversal limits/i,
   );
+});
 
+test("bounds and cancels skill attachment preflight", async () => {
   const deepDirectory = path.join(external, "deep-directory");
   let nestedDirectory = deepDirectory;
   mkdirSync(nestedDirectory);
@@ -385,7 +399,9 @@ test("bounds and cancels attachment directory preflight", async () => {
   );
   queueMicrotask(() => controller.abort());
   await assert.rejects(pending, (error: Error) => error.name === "AbortError");
+});
 
+test("bounds the number of entries in extension attachment directories", async () => {
   const wideExtensionDirectory = path.join(external, "wide-extension-directory");
   mkdirSync(wideExtensionDirectory);
   for (let index = 0; index <= MAX_EXTENSION_SCAN_ENTRIES; index++) {
@@ -399,7 +415,9 @@ test("bounds and cancels attachment directory preflight", async () => {
       ),
     /extension attachment exceeds preflight limits/i,
   );
+});
 
+test("bounds the number of entries across package resource directories", async () => {
   const widePackageDirectory = path.join(external, "wide-package-directory");
   mkdirSync(path.join(widePackageDirectory, "extensions"), { recursive: true });
   mkdirSync(path.join(widePackageDirectory, "prompts"));
@@ -415,7 +433,9 @@ test("bounds and cancels attachment directory preflight", async () => {
       ),
     /extension attachment exceeds preflight limits/i,
   );
+});
 
+test("bounds and cancels extension attachment preflight", async () => {
   const oversizedManifestDirectory = path.join(external, "oversized-manifest-directory");
   mkdirSync(oversizedManifestDirectory);
   writeFileSync(path.join(oversizedManifestDirectory, "package.json"), Buffer.alloc(MAX_EXTENSION_METADATA_BYTES + 1));
@@ -833,6 +853,61 @@ test("allows explicit external resources but rejects every loaded project path w
   );
 });
 
+test.each(
+  (["skill", "extension"] as const).flatMap((kind) =>
+    (["project", "external", "project-alias", "external-alias"] as const).flatMap((placement) =>
+      [false, true].map((symlinkedCwd) => ({ kind, placement, symlinkedCwd })),
+    ),
+  ),
+)("preserves $kind trust at $placement with symlinked cwd=$symlinkedCwd", async ({ kind, placement, symlinkedCwd }) => {
+  let cwd = project;
+  if (symlinkedCwd) {
+    cwd = path.join(root, "project-cwd");
+    symlinkSync(project, cwd, "dir");
+  }
+  const filename = kind === "skill" ? "resource.md" : "resource.ts";
+  const content =
+    kind === "skill" ? "---\nname: trusted-resource\ndescription: Test.\n---\n" : "export default () => {};\n";
+  const projectFile = path.join(cwd, filename);
+  const externalFile = path.join(external, filename);
+  writeFileSync(projectFile, content);
+  writeFileSync(externalFile, content);
+  const projectAlias = path.join(cwd, `external-${filename}`);
+  const externalAlias = path.join(external, `project-${filename}`);
+  symlinkSync(externalFile, projectAlias);
+  symlinkSync(projectFile, externalAlias);
+  const resource = {
+    project: projectFile,
+    external: externalFile,
+    "project-alias": projectAlias,
+    "external-alias": externalAlias,
+  }[placement];
+  const input = kind === "skill" ? { skills: [resource] } : { extensions: [{ path: resource, tools: [] }] };
+  const resolving = resolveResourceAttachments(input, { cwd, projectTrusted: false, coreTools: [] });
+  if (placement === "external") {
+    const resolved = await resolving;
+    if (kind === "skill") assert.deepEqual(resolved.skills, [realpathSync(externalFile)]);
+    else assert.deepEqual(resolved.extensions, [{ path: realpathSync(externalFile), tools: [] }]);
+  } else {
+    await assert.rejects(resolving, {
+      name: "Error",
+      message: `Subagent ${kind} cannot load a project path because the project is not trusted.`,
+    });
+  }
+});
+
+test.each(["skill", "extension"] as const)("%s path existence errors precede trust errors", async (kind) => {
+  const missing = path.join(project, "missing");
+  const input = kind === "skill" ? { skills: [missing] } : { extensions: [{ path: missing, tools: [] }] };
+  await assert.rejects(
+    () => resolveResourceAttachments(input, { cwd: project, projectTrusted: false, coreTools: [] }),
+    {
+      name: "Error",
+      message: `Subagent ${kind} path does not exist: ${missing}`,
+    },
+  );
+});
+
 test("applies manifest overrides before trust-gating resolved resources", async () => {
   const packageDirectory = path.join(external, "overridden-project-resources");
   const extension = path.join(packageDirectory, "extension.ts");
@@ -1145,7 +1220,10 @@ test("rejects remote, missing, invalid, and oversized attachment inputs", async 
     { value: { skills: [`${regularFile}\0suffix`] }, error: /control/i },
     { value: { skills: [`${regularFile}${"界".repeat(1_400)}`] }, error: /4096 UTF-8 bytes/i },
     { value: { extensions: [{ path: regularFile, tools: "read" }] }, error: /tools.*array/i },
-    { value: { extensions: [{ path: regularFile, tools: ["bad,name"] }] }, error: /tool name/i },
+    ...["bad,name", "read*", "read?", "+read", "-read"].map((tool) => ({
+      value: { extensions: [{ path: regularFile, tools: [tool] }] },
+      error: /tool name/i,
+    })),
     { value: { extensions: [{ path: regularFile, tools: ["bad\u001bname"] }] }, error: /tool name/i },
     { value: { extensions: [{ path: regularFile, tools: ["x".repeat(129)] }] }, error: /128 characters/i },
     { value: { extensions: [{ path: regularFile, tools: ["read"] }] }, error: /conflicts.*built-in read/i },

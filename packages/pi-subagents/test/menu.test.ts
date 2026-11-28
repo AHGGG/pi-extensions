@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type ExtensionCommandContext, initTheme } from "@earendil-works/pi-coding-agent";
-import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
+import type { Component, TUI } from "@earendil-works/pi-tui";
+import {
+  getKeybindings,
+  KeybindingsManager,
+  setKeybindings,
+  TUI_KEYBINDINGS,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
 import { createRpcHarness, createTuiHarness } from "@narumitw/pi-tui-kit/testing";
-import { test, vi } from "vitest";
+import { afterEach, test, vi } from "vitest";
 import { showSubagentsMenu } from "../src/menu.js";
+import type { ActiveJobDisplay, SubagentRuntime } from "../src/runtime.js";
 import { DEFAULT_SUBAGENT_SETTINGS } from "../src/settings.js";
+import { showSubagentSettings } from "../src/settings-ui.js";
 import { JOB_STATES, type JobSummary } from "../src/types.js";
+import { createSubagentWidgetController, SUBAGENT_WIDGET_KEY } from "../src/widget.js";
 
 initTheme("dark");
 
@@ -127,8 +138,8 @@ test("RPC Status, Help, empty Jobs and Settings use one manager with observable 
   assert.match(status, /Active jobs: 0/u);
   assert.match(status, /Omitted jobs: 2/u);
   assert.match(status, /Show widget: true/u);
-  assert.match(status, /Show job ID: true/u);
-  assert.match(status, /Show tools: true/u);
+  assert.match(status, /Show job ID: false/u);
+  assert.match(status, /Show tools: false/u);
   assert.match(status, /Show timing: true/u);
   assert.match(status, /User settings: \/user\/pi-subagents.json/u);
   assert.doesNotMatch(status, /hidden|\p{Bidi_Control}/u);
@@ -280,6 +291,223 @@ test("manager frame uses callback theme, bounds all heights and supports custom 
   assert.ok(roles.includes("border"));
   assert.ok(roles.includes("muted"));
   assert.equal(tui.isOpen, false);
+});
+
+const widgetCleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const dispose of widgetCleanups.splice(0)) dispose();
+});
+
+function presentationFixture() {
+  const current = fixture();
+  const bindings = new KeybindingsManager(TUI_KEYBINDINGS, {
+    "tui.select.down": "ctrl+n",
+    "tui.select.confirm": "ctrl+y",
+    "tui.select.cancel": "ctrl+x",
+  });
+  const original = getKeybindings();
+  setKeybindings(bindings);
+  widgetCleanups.push(() => setKeybindings(original));
+  const tui = createTuiHarness({ keybindings: bindings, width: 160 });
+  current.ctx.ui.custom = tui.custom;
+  const rawId = "job_\u001b[31mone\u001b[0m";
+  let jobs: ActiveJobDisplay[] = [
+    {
+      jobId: rawId,
+      task: "First task",
+      state: "running",
+      thinkingLevel: "high",
+      defaultThinkingLevel: "medium",
+      elapsedMs: 0,
+      tools: ["read"],
+    },
+    {
+      jobId: "job_one",
+      task: "Second task",
+      state: "queued",
+      thinkingLevel: "off",
+      defaultThinkingLevel: "medium",
+      elapsedMs: 0,
+      tools: [],
+    },
+  ];
+  current.state.jobs = jobs.map(({ jobId, state }) => ({ jobId, state, createdAt: 0 }));
+  let change!: () => void;
+  const runtime = {
+    activeJobsForDisplay: () => jobs,
+    subscribeJobs: (callback: () => void) => {
+      change = callback;
+      return () => {};
+    },
+  } as unknown as SubagentRuntime;
+  const controller = createSubagentWidgetController(runtime);
+  let component: Component | undefined;
+  const theme = { fg: (_role: string, value: string) => value } as Theme;
+  Object.assign(current.ctx.ui, {
+    theme,
+    setWidget: (key: string, value: ((tui: TUI, theme: Theme) => Component) | undefined) => {
+      assert.equal(key, SUBAGENT_WIDGET_KEY);
+      component = value?.({ terminal: { rows: 36 }, requestRender() {} } as TUI, theme);
+    },
+  });
+  Object.assign(current.ctx, { isIdle: () => true, sessionManager: {} });
+  controller.start(current.ctx);
+  widgetCleanups.push(() => controller.shutdown(current.ctx));
+  const controls = controller.controls(current.ctx);
+  assert.ok(controls);
+  return {
+    ...current,
+    tui,
+    controller,
+    controls,
+    rawId,
+    options: {
+      ...current.options,
+      widget: controls,
+      showSettings: (signal: AbortSignal) =>
+        showSubagentSettings(current.ctx, {
+          signal,
+          isCurrent: current.options.isCurrent,
+          get: () => current.state.settings,
+          widget: controls,
+          save: async (key, value) => ({ ...current.state.settings, [key]: value }),
+          apply: (settings) => {
+            current.state.settings = settings;
+            controller.update(current.ctx, settings);
+          },
+        }),
+    },
+    render: () => text(component?.render(200) ?? []),
+    changeTask() {
+      jobs = jobs.map((job) => ({ ...job, task: "New assignment" }));
+      change();
+    },
+  };
+}
+
+async function choosePresentation(tui: ReturnType<typeof createTuiHarness>, label: string) {
+  for (let index = 0; index < 20; index++) {
+    if (tui.render().some((line) => stripVTControlCharacters(line).includes(`→ ${label}`))) {
+      tui.send("\u0019"); // Remapped confirm, not the default Enter.
+      await tui.waitForOpen();
+      return;
+    }
+    tui.send("\u000e");
+  }
+  throw new Error(`Menu item not found: ${label}`);
+}
+
+test("remapped widget menu controls actual presentation and disabled settings beat pin", async () => {
+  const f = presentationFixture();
+  const command = showSubagentsMenu(f.ctx, f.options);
+  await f.tui.waitForOpen();
+  await choosePresentation(f.tui, "Settings");
+  const originalWidget = f.render();
+  const settings = text(f.tui.render());
+  assert.match(settings, /Subagents Settings *\nPreview · sample jobs/u);
+  assert.match(settings, /Check documentation links[^\n]*\n─{160}\n\nSaved preferences\n→ Show widget/u);
+  assert.match(settings, /Show timing[^\n]*\nThis session\n {2}Status view/u);
+  assert.doesNotMatch(settings, /▾|▸/u);
+  const groupHeading = f.tui.render().findIndex((line) => stripVTControlCharacters(line) === "This session");
+  assert.ok(groupHeading >= 0);
+  f.tui.mouse({ type: "click", x: 4, y: groupHeading });
+  assert.equal(text(f.tui.render()), settings);
+  f.tui.mouse({ type: "click", x: 4, y: groupHeading + 1 });
+  assert.match(text(f.tui.render()), /Preview · sample jobs[\s\S]+Review release notes[\s\S]+→ Job rows/u);
+  assert.doesNotMatch(text(f.tui.render()), /Saved preferences|This session/u);
+  f.tui.send("\u000e");
+  const summaryPreview = text(f.tui.render());
+  assert.match(summaryPreview, /Preview · sample jobs\n.*1 running · 1 queued/u);
+  assert.doesNotMatch(summaryPreview, /Review release notes/u);
+  f.tui.send("\u000e");
+  assert.match(text(f.tui.render()), /Preview · sample jobs\nStatus hidden for this session\.\n─{160}\n/u);
+  assert.equal(f.render(), originalWidget);
+  f.tui.send("\u0018");
+  assert.match(text(f.tui.render()), /Review release notes/u);
+  assert.equal(f.render(), originalWidget);
+  const grouped = text(f.tui.resize({ rows: 20, width: 160 }));
+  assert.doesNotMatch(grouped, /Preview/u);
+  assert.match(grouped, /Saved preferences[\s\S]+This session\n→ Status view/u);
+  const short = text(f.tui.resize({ rows: 8, width: 80 }));
+  assert.doesNotMatch(short, /Saved preferences|This session/u);
+  assert.match(short, /→ Status view/u);
+  await choosePresentation(f.tui, "Status view");
+  const clipped = f.tui.resize({ rows: 8, width: 80 });
+  assert.equal(clipped.length, 5);
+  assert.match(text(clipped), /→ Job rows/u);
+  assert.doesNotMatch(text(clipped), /Preview/u);
+  assert.equal(clipped.map(stripVTControlCharacters).filter((row) => row === "─".repeat(80)).length, 2);
+  const countRow = clipped.findIndex((line) => line.includes("Counts only"));
+  assert.ok(countRow >= 0);
+  f.tui.mouse({ type: "click", x: 4, y: countRow });
+  const compact = f.render();
+  f.tui.resize({ rows: 24, width: 160 });
+  await choosePresentation(f.tui, "Pin status view");
+  const pinned = text(f.tui.render());
+  await choosePresentation(f.tui, "Status view");
+  await choosePresentation(f.tui, "Hidden");
+  const hidden = f.render();
+  await choosePresentation(f.tui, "Status view");
+  await choosePresentation(f.tui, "Job rows");
+  const shown = f.render();
+  await choosePresentation(f.tui, "Show widget");
+  await f.tui.waitForPending();
+  const disabled = f.render();
+  const disabledMenu = text(f.tui.render());
+  f.tui.send("\u0018"); // Remapped back returns to the root.
+  await f.tui.waitForOpen();
+  const root = text(f.tui.render());
+  f.tui.press("ctrl+c");
+  await command;
+  assert.match(compact, /1 running · 1 queued/u);
+  assert.doesNotMatch(compact, /thinking:/u);
+  assert.match(pinned, /Pin status view\s+Yes/u);
+  assert.equal(hidden, "");
+  assert.match(shown, /thinking: high/u);
+  assert.equal(disabled, "");
+  assert.match(disabledMenu, /Hidden by Show widget/u);
+  assert.match(root, /Settings/u);
+  assert.doesNotMatch(root, /Widget view/u);
+  assert.equal(f.options.cancelJob.mock.calls.length, 0);
+  assert.deepEqual(f.notifications, []);
+});
+
+test("item menu uses raw IDs, rejects a stale selected revision, and resets removed presentation only", async () => {
+  const f = presentationFixture();
+  const command = showSubagentsMenu(f.ctx, f.options);
+  await f.tui.waitForOpen();
+  await choosePresentation(f.tui, "Jobs");
+  await choosePresentation(f.tui, "job_one"); // Same sanitized label; first item has the raw escaped ID.
+  const details = text(f.tui.render());
+  f.changeTask(); // The selected handle is now stale.
+  await choosePresentation(f.tui, "Widget: job summary");
+  const staleResult = f.render();
+  await choosePresentation(f.tui, "Widget: job summary");
+  const compact = f.render();
+  await choosePresentation(f.tui, "Remove from widget (keep job)");
+  const removed = f.render();
+  f.tui.send("\u0018");
+  await f.tui.waitForOpen();
+  f.tui.send("\u0018");
+  await f.tui.waitForOpen();
+  await choosePresentation(f.tui, "Settings");
+  await choosePresentation(f.tui, "Restore job rows");
+  const reset = f.render();
+  f.tui.press("ctrl+c");
+  await command;
+  assert.match(details, /Job ID: job_one/u);
+  assert.equal(details.includes("\u001b[31m"), false);
+  assert.equal((staleResult.match(/thinking:/gu) ?? []).length, 2);
+  assert.equal((compact.match(/thinking:/gu) ?? []).length, 1);
+  assert.match(compact, /▶ New assignment\n/u);
+  assert.match(removed, /1 not shown \(1 removed\)/u);
+  assert.doesNotMatch(removed, /thinking: high/u);
+  assert.match(reset, /thinking: high/u);
+  assert.match(reset, /thinking: off/u);
+  assert.equal(f.state.jobs[0]?.jobId, f.rawId);
+  assert.equal(f.state.jobs.length, 2);
+  assert.equal(f.options.cancelJob.mock.calls.length, 0);
+  assert.deepEqual(f.notifications, []);
 });
 
 test.each(["print", "json"] as const)("%s does not open TUI or mutate jobs", async (mode) => {

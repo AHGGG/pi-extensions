@@ -58,8 +58,11 @@ test("WebDAV root publications and probe cleanup stay under the configured colle
   }
 });
 
-for (const kind of ["r2", "s3-compatible"] as const) {
-  test(`${kind} root uses plain object keys and retains history across backend instances`, async () => {
+for (const [kind, version] of [
+  ["r2", 1],
+  ["s3-compatible", 1],
+] as const) {
+  test(`${kind} root uses plain keys and retains version ${version} history across instances`, async () => {
     const config: ResolvedS3Backend = {
       type: "s3",
       profile: {
@@ -100,10 +103,7 @@ for (const kind of ["r2", "s3-compatible"] as const) {
         : new Response(null, { status: 404 });
     };
     try {
-      const first = {
-        ...snapshot([{ path: "settings.json", content: Buffer.from("root") }]),
-        profile: "root",
-      };
+      const first = { ...snapshot([{ path: "settings.json", content: Buffer.from("root") }]), profile: "root" };
       const result = await new S3SyncBackend(config).publishSnapshot(first, { kind: "missing" });
       assert.deepEqual(
         [...objects.keys()].sort(),

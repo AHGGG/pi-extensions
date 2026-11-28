@@ -1,5 +1,109 @@
 # @narumitw/pi-plan-mode
 
+## 0.63.1
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.63.0
+
+### Minor Changes
+
+- 1d22c5f: Share a movable, resizable floating frame between BTW and Plan Mode. Plan Mode adds an optional live, read-only Floating Plan pane that leaves focus in the main editor until explicitly activated. BTW keeps its existing floating behavior.
+
+### Patch Changes
+
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
+## 0.62.1
+
+### Patch Changes
+
+- ef62d91: Start the fullscreen Plan pane at half the available width and remember its last dragged width across sessions and restarts.
+
+## 0.62.0
+
+### Minor Changes
+
+- cb6b507: Open the fullscreen Plan pane only when a draft or completed plan has content to show. Press F4 from the main editor to hide or reopen it on the configured side without changing settings.
+
+## 0.61.0
+
+### Minor Changes
+
+- bfd6893: Show the current completed plan in a read-only side pane in Pi's fullscreen terminal. Place the pane on the left or right, or turn it off from Plan settings.
+- 7f3b7b1: Use Pi's native file tools to maintain one managed Markdown draft in eligible Plan workflows. The fullscreen pane previews successful changes, and `plan_mode_complete({})` snapshots the draft for review and implementation. Read-only workflows retain text-based completion.
+- d5d3ad2: Drag the fullscreen Plan pane divider to resize it on either side. The pane and conversation keep usable widths, and the chosen width stays in effect only while the pane is mounted.
+- 4bdddb6: Show a short completion confirmation in the conversation while the fullscreen Plan pane displays the same plan. Keep the full result when the pane is hidden and preserve it in exports and non-interactive output.
+
+### Patch Changes
+
+- 2dc2026: Allow `git --no-optional-locks status --short` and other reviewed Git inspections with this flag in Plan mode's Bash and PowerShell tools. Subcommands and other arguments still pass their existing safety checks.
+- Updated dependencies [1cbb470]
+  - @narumitw/pi-tui-kit@0.71.0
+
+## 0.60.3
+
+### Patch Changes
+
+- df62c83: Fix duplicate option numbers in Plan mode questionnaires in TUI and RPC.
+  Recognize complete sequences that use `1.` or `1)`, even with leading spaces.
+  Keep the prefixes if removing them would leave a label with no visible text.
+  Show predefined option numbers apart from the answer text on the TUI review
+  page. Leave selected answers unchanged.
+- Updated dependencies [df62c83]
+  - @narumitw/pi-tui-kit@0.70.1
+
+## 0.60.2
+
+### Patch Changes
+
+- 757800f: Skip unchanged branch-local state writes so an idle instance does not append a stale state branch during shutdown. Preserve meaningful state changes and completion recovery, and make repeated shutdown share one cleanup task.
+
+## 0.60.1
+
+### Patch Changes
+
+- cf7b63d: Put editor widget names and short current count/state summaries in their divider lines. Remove duplicate body titles while retaining safety text, detail rows, privacy modes, and standalone RPC/tool output. In fullscreen Pi, click anywhere in a widget to collapse it to one named line, then click that line to restore the latest content. Preserve independent, session-local disclosure through updates without taking editor focus, changing domain data, or stopping background work. Existing owner controls provide keyboard restoration; regular-mode mouse input remains terminal-owned.
+  
+  The Kit minor release supplies the named widget state and publisher disclosure APIs. Changesets raises all adopting consumers' Kit dependency floors in the same Version PR. Publish and verify the exact Kit artifact before its consumers.
+- Updated dependencies [cf7b63d]
+  - @narumitw/pi-tui-kit@0.70.0
+
+## 0.60.0
+
+### Minor Changes
+
+- 522796b: Add free discussion within Plan mode. Switch with F2 when no native Pi binding uses it, or use the active `/plan` menu. Switching discards unfinished questionnaire answers without changing the main prompt draft. Discussion keeps read-only restrictions and stores completed plans without opening an automatic action menu. Restore the interaction mode with the workflow; new workflows start with questionnaires enabled.
+
+### Patch Changes
+
+- 227aedc: Preserve wide graphemes in expanded question details and prevent leading combining marks from making decorative prefixes exceed the viewport. Apply the same bounds to questions, answers, notes, cancellations, and errors.
+- b6da988: Show compact, themed question-and-answer summaries in the transcript, with full questions and notes available when tool output is expanded.
+- Updated dependencies [4f79c28]
+  - @narumitw/pi-tui-kit@0.69.1
+
+## 0.59.6
+
+### Patch Changes
+
+- 6c76ef1: Report inline Plan questions, Notes template editing, and Progress settings as waiting for user input on supported Pi hosts and terminals. Add optional consumer-owned blocked metadata to Kit custom interactions and questionnaires without marking loaders or changing RPC and print behavior. Settle host-disposed interactions and drain their work without interrupting native reset or restoring stale editor drafts.
+- e484010: Include the existing package-root CHANGELOG.md in extension tarballs so Pi can show native update notices. Keep Changesets version headings and Pi's first-observation and collapseChangelog behavior unchanged.
+- Updated dependencies [54f2700]
+- Updated dependencies [6c76ef1]
+  - @narumitw/pi-tui-kit@0.69.0
+
+## 0.59.5
+
+### Patch Changes
+
+- 9d3e0d7: Prevent passive UI timers from keeping Node alive while preserving status expiry, settings reloads, paste handling, and cleanup.
+- Updated dependencies [9d3e0d7]
+  - @narumitw/pi-tui-kit@0.68.1
+
 ## 0.59.4
 
 ### Patch Changes

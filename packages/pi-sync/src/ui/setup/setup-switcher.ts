@@ -1,11 +1,17 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { defineMenu, runMenu } from "@narumitw/pi-tui-kit";
-import { loadConfig, syncConfigReviewIdentity } from "../../settings/config.js";
+import {
+  loadConfigForCheck,
+  loadSettingsConfig,
+  syncCheckConfigFingerprint,
+  syncConfigReviewIdentity,
+} from "../../settings/config.js";
 import { loadOnSwitch, readLocalConfigObject } from "../../settings/settings-store.js";
 import type { AnySyncConfig } from "../../settings/settings-types.js";
 import { ownRecord } from "../../settings/settings-validation.js";
 import { useSyncSetup } from "../../sync/setup-switch.js";
 import { errorMessage } from "../../sync/sync-errors.js";
+import { syncSessionsSelected } from "../../sync/sync-policy.js";
 import { automaticSyncSummary } from "../automatic-sync-summary.js";
 import { type RunRoute, runCancellableOperation } from "../cancellable-operation.js";
 import { dispatchManagerResult } from "../manager-result-dispatcher.js";
@@ -78,7 +84,7 @@ export async function showSetupSwitcher(
 ) {
   const raw = await readLocalConfigObject();
   if (signal?.aborted) return false;
-  if (raw?.version !== 3 && raw?.version !== 4 && raw?.version !== 5) {
+  if (!raw) {
     ctx.ui.notify("Add a second sync setup before switching setups.", "info");
     return false;
   }
@@ -102,8 +108,11 @@ export async function showSetupSwitcher(
     return false;
   }
   let config: AnySyncConfig;
+  let metadata: AnySyncConfig;
   try {
-    config = await loadConfig(name);
+    metadata = await loadSettingsConfig(name);
+    if (signal?.aborted) return false;
+    config = await loadConfigForCheck(name, signal);
     if (signal?.aborted) return false;
   } catch (error) {
     ctx.ui.notify(
@@ -126,11 +135,11 @@ export async function showSetupSwitcher(
       `From: ${safeTerminalText(active ?? "none")}`,
       `To: ${safeTerminalText(name)}`,
       `Storage: ${backendStorageDescription(config)}`,
-      `Included content: ${config.include.length} paths`,
-      `Automatic sync: ${automaticSyncSummary(config.automatic)} · Sessions: ${config.include.includes("sessions") ? "On" : "Off"}`,
+      config.scope === "agent-directory"
+        ? `Scope: Pi agent directory · ${config.exclude?.length ?? 0} excluded and ${config.reinclude?.length ?? 0} re-included rules`
+        : `Included content: ${config.include.length} paths`,
+      `Automatic sync: ${automaticSyncSummary(config.automatic)} · Sessions: ${syncSessionsSelected(config) ? "On" : "Off"}`,
       `Automatic transfer at startup: ${config.automaticTransfer ? "On — may upload, replace, or delete selected files; no reload" : "Off"}`,
-      `Agent mode: ${config.agentMode ? "On (experimental; autonomous merged sync)" : "Off"}`,
-      `Continuous sync: ${config.continuous ? (config.agentMode ? "On (experimental; recurring requests and transfers)" : "Saved On; paused until Agent mode is enabled") : "Off"}`,
       "",
       switchEffect,
     ].join("\n"),
@@ -165,7 +174,8 @@ export async function showSetupSwitcher(
       },
       onSwitch,
       signal,
-      syncConfigReviewIdentity(config),
+      syncConfigReviewIdentity(metadata),
+      syncCheckConfigFingerprint(config),
     );
     if (pullClosed) return "closed";
     return result.pullApplied ? "pull-attempted" : "switched";

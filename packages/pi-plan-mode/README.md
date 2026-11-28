@@ -7,8 +7,10 @@ Use a Codex-like `/plan` mode to explore a codebase, resolve important questions
 ## ✨ Features
 
 - Starts and manages Plan mode through `/plan`, `/plan start`, or `/plan <prompt>`.
-- Blocks mutations, inactive helpers, and unsafe shell forms while keeping helper schemas stable.
-- Uses structured questions for important ambiguity and explicit completion for a decision-ready plan.
+- Keeps project files read-only and lets eligible workflows edit one private Markdown draft with Pi's native tools.
+- Shows the latest draft in the fullscreen side pane and snapshots it on completion.
+- Switches between structured questionnaires and free discussion without changing tool permissions.
+- Uses explicit completion for a decision-ready plan.
 - Reviews the complete plan before implementation, export, save, further planning, or discard.
 - Implements in the planning session or a fresh linked session with the approved plan.
 - Configures persistent or one-shot destination model and thinking choices for fresh implementation.
@@ -46,16 +48,16 @@ Install only from sources you trust because Pi extensions run with Pi's permissi
 Run `/plan` to open the state-aware menu, then start Plan mode and ask the agent to inspect and design the change.
 Run `/plan <prompt>` when the first planning request is already known.
 
-## 🗺️ How it works
+## 🧭 How it works
 
 Plan mode keeps exploration and implementation on opposite sides of an explicit review boundary:
 
 ```mermaid
 flowchart LR
     start["Start: /plan or /plan with a prompt"]
-    start --> explore["Explore safely: inspect and clarify"]
+    start --> explore["Inspect, clarify, and update the managed draft"]
     explore --> complete["Complete the plan with plan_mode_complete"]
-    complete --> review["Review the ready plan"]
+    complete --> review["Review the ready plan: use /plan in discussion"]
     review -->|Revise| explore
     review -->|Implement here| current["Current session: planning context retained"]
     review -->|Start fresh| fresh["Fresh session: approved plan transferred"]
@@ -63,7 +65,7 @@ flowchart LR
     review -->|Export| exported["Markdown file"]
 ```
 
-During planning, the agent can inspect the project and ask material questions, but Plan mode blocks editing tools and unsafe shell forms. Implementation starts only after the plan is complete and you choose a handoff:
+During planning, the agent can inspect the project, ask material questions, and update a managed draft when available. It cannot use native editing tools on project files. Implementation starts only after you review the completed plan and choose a handoff:
 
 ```mermaid
 sequenceDiagram
@@ -77,7 +79,12 @@ sequenceDiagram
     Plan->>User: Ask material questions when needed
     User-->>Plan: Answer or refine the request
     Plan->>Pi: Submit the complete plan
-    Pi-->>User: Show the ready-plan review
+    alt Questionnaires enabled
+        Pi-->>User: Show the ready-plan action menu
+    else Free discussion
+        Pi-->>User: Display and store the ready plan without a menu
+        User->>Pi: Open /plan when ready
+    end
     alt Implement here
         Pi->>Work: Restore Normal mode in the current session
     else Start fresh and implement
@@ -89,7 +96,7 @@ sequenceDiagram
 
 | Command | Purpose |
 | --- | --- |
-| `/plan` | Start or manage planning, review a plan, or choose same-session or fresh-session implementation. |
+| `/plan` | Start or manage planning, switch questionnaire/discussion mode, review a plan, or choose same-session or fresh-session implementation. |
 | `/plan start` | Enter Plan mode without sending a model message. |
 | `/plan <prompt>` | Start planning with a prompt, or send a follow-up while already active. |
 | `/plan tools` | Choose a session-specific tool policy, then start; cancellation changes nothing. |
@@ -113,15 +120,15 @@ See [command workflows](./docs/command-workflows.md) for tool selection, busy-st
 
 ## 🔒 Security and privacy
 
-While Plan mode is active, the policy blocks built-in editing tools and instructs the agent not to edit files or implement the change.
-It should explore first and ask structured questions when a preference or tradeoff materially changes the plan.
+While Plan mode is active, the policy blocks project file edits by native tools and instructs the agent not to implement the change. Eligible automatic-policy workflows allow native `write` and `edit` on one managed draft only.
+It should explore first and ask structured questions when a preference or tradeoff materially changes the plan, or ask in plain text during free discussion.
 Configure persistent defaults or a one-workflow tool override before activation; active and ready workflows lock those controls.
 
 Plan mode registers `plan_mode_question` and `plan_mode_complete` during extension load and never changes their active status itself.
 Another active-tool policy may hide them, in which case Plan start or restore fails without widening that policy.
 By default, the Plan policy allows active safe built-ins such as `read`, limited `bash`, limited `powershell`, `grep`, `find`, and `ls`.
 The optional native `powershell` tool must be active when an automatic Plan policy starts, for example through Pi's Windows `defaultTools` setting, unless its name was explicitly retained for first-request resolution.
-Tools named `edit`, `write`, or `update_plan` and deselected tools are blocked at execution time even though active schemas remain visible.
+`update_plan`, deselected tools, and `edit` or `write` calls outside the managed draft exception are blocked at execution time even though active schemas remain visible.
 Tools outside the reviewed core policy—including native MCP tools, native orchestration, extensions, and custom tools—are denied by default; explicitly allow their names before starting only when you accept the risk.
 Server annotations such as `readOnlyHint` are unverified hints, not permission or a safety guarantee.
 For example, opt into `mcp__docs__read`, `mcp__firecrawl__firecrawl_scrape`, or `lsp_diagnostics` through `/plan tools` or `defaultPlanTools` before the next workflow.
@@ -131,7 +138,7 @@ Registered `codemode` and `deferred` tools are selectable without direct activat
 MCP `codemode-deferred` follows its public `deferred` exposure.
 Select an orchestrator such as `codemode` or `tool_search` separately when needed: allowing it does not authorize its callees, and selecting an MCP tool does not enable its orchestrator.
 Pi's `tool_search` may declare tools independently, but declaration does not admit unselected names to the frozen Plan policy.
-Every nested call remains individually gated, including editing and limited-shell restrictions.
+Every nested call remains individually gated; the managed draft write exception is only for direct model calls.
 Hidden tools remain unavailable even when selected or listed as active; unsupported exposure and unavailable policy metadata fail closed.
 Registered but inactive direct tools, unregistered tools, blocked core tools, and unselected tools report distinct denial guidance.
 A tool admitted before later deactivation can be reactivated and reused in the current workflow without restarting.
@@ -141,7 +148,7 @@ Limited `bash` uses a fail-closed Bash policy, including when an extension overr
 It accepts common inspection commands, read-only Git and npm queries, pipelines and command lists composed entirely of accepted commands, plus selected checks such as `npm test`, `npm run typecheck`, and `cargo test`.
 Case-insensitive `-i` is allowed for inspection commands such as `rg`, `grep`, and `git grep`. Commands where `-i` edits in place, including `sed`, stay blocked.
 It also accepts `hostname` without arguments and local Windows `tasklist` queries using reviewed display, filter, module, and service flags.
-Reviewed Git inspections may place `--no-pager` before the accepted subcommand.
+Reviewed Git inspections may place `--no-pager` or `--no-optional-locks` before the accepted subcommand. For example, `git --no-optional-locks status --short` skips optional work that requires a Git lock.
 They may also place one or more complete `-C <path>` pairs before the accepted subcommand only when every path is `.` or the exact current Pi working directory.
 Other targets are rejected so `git -C` cannot introduce executable configuration, hooks, filters, signing programs, or lazy-fetch remotes from another repository.
 It rejects output/input redirects, shell expansion, substitutions, subshells, background jobs, incomplete or directory-changing `-C` pairs, other Git global options, Git config overrides, mutating flags, dependency changes, editors, and unknown commands.
@@ -161,6 +168,20 @@ Trusted commands can still mutate data or execute code with Pi's permissions; se
 
 ## 🧭 Planning and implementation
 
+Each new Plan workflow starts with questionnaires enabled.
+In TUI, F2 switches between questionnaires and free discussion only when the main editor is idle or the current workflow's questionnaire is open; it does not toggle Plan mode itself.
+If an effective native Pi keybinding uses F2, this shortcut is not registered or shown; use the active `/plan` menu instead.
+Other running work does not accept the toggle.
+Switching from a questionnaire discards all unfinished answers and notes, leaves the main prompt draft unchanged, and stops the questionnaire run without sending a message.
+Enabling questionnaires again does not call the model or reopen old questions.
+
+Free discussion keeps the same tool permissions and allows plain-text questions without questionnaire dialogs.
+Completed plans are still displayed, stored, and marked `plan ready`, but no automatic action menu opens; use `/plan` manually to implement, save, export, revise, exit, or enable questionnaires.
+The editor widget shows the interaction mode and the available F2 or `/plan` entry point, including when a plan is ready.
+In fullscreen TUI mode, click the **Plan mode** divider or any body row, including its blank right side, to collapse or expand it. Collapse changes only the display, not the workflow or tool permissions. The choice survives status updates and branch navigation, but resets on session replacement or reload. Open `/plan` without arguments to expand it from the keyboard.
+The interaction mode restores with the active workflow on reload or resume; a new workflow starts with questionnaires enabled.
+See [interaction switching](./docs/command-workflows.md#questionnaires-and-free-discussion) for RPC behavior and recovery.
+
 `plan_mode_question` follows Codex's `request_user_input` pattern: the agent can ask 1-3 concise questions, each with meaningful options and a free-form Other path.
 In TUI mode, a single question shows its header as plain muted text, submits as soon as its preset or custom answer is confirmed, and does not show tabs, Review, or question-navigation controls.
 Add an optional note with `n` before confirming a single preset answer.
@@ -170,12 +191,14 @@ Use up and down to choose an option, Enter to record it and advance, or `n` to r
 Press `n` again on an answered item to edit or clear its note.
 Revisit a question to replace its answer; changing the chosen option clears its prior note.
 Review lists every answer and note, blocks incomplete submission, and requires returning to a question to edit its answer or note.
+The transcript shows a compact summary of each answer instead of raw tool JSON. Expand the tool output to read the full questions, answers, and notes.
 Custom answers and notes retain their raw submitted text in the tool result, while terminal rendering is sanitized.
 In TUI mode, a custom editor registered through Pi's `ctx.ui.setEditorComponent()` also handles answer and note editing in a separate instance, without changing the main prompt draft.
 While that editor is active, it controls Escape and submission keys; Ctrl+C still cancels the question.
 The editor's submitted value is retained, including any whitespace normalization it intentionally applies.
 Without a custom editor, existing editing and cancellation behavior is unchanged.
 The TUI rejects either field above 4,000 characters instead of truncating it.
+On Pi 1.5 or later, the inline question prompt reports `question` waiting status to supported terminals until it closes. Older hosts keep the same question UI without this terminal status.
 RPC keeps the existing sequential `select` and `editor` dialogs because Pi RPC cannot render custom TUI components.
 If you cancel or no interactive UI is available, the agent should ask a concise plain-text question or proceed only with a clearly stated low-risk assumption instead of prematurely producing a final plan.
 
@@ -187,21 +210,20 @@ A tool registered or first made available later waits for the next Plan workflow
 If an extension overrides a built-in tool with the same name, Pi exposes the effective tool for that name and the selector shows that source.
 
 A complete Plan mode answer should appear only after the agent has resolved discoverable facts and high-impact user decisions.
-The agent must call `plan_mode_complete({ plan })` alone as its final action, passing the complete Markdown plan.
-The tool rejects empty or whitespace-only plans and plans longer than 50,000 JavaScript characters; it does not truncate.
-Its visible result contains the full plan, and versioned result details let the extension restore it safely from the active session branch.
+In an eligible workflow, the agent maintains the Markdown draft with Pi's native `write`, `edit`, and `read`, then calls `plan_mode_complete({})` alone. The tool validates the file and stores its full contents as a session snapshot. `/plan show`, save, export, and implementation use that snapshot, not the live draft. See [managed Markdown drafts](./docs/command-workflows.md#managed-markdown-drafts) for eligibility, storage, and limits.
+Read-only workflows still call `plan_mode_complete({ plan })` with the complete Markdown. Neither workflow accepts empty or whitespace-only plans or plans longer than 50,000 JavaScript characters.
+When the Plan pane shows the completed plan, the live tool result shows a short confirmation instead of repeating the Markdown. If the pane is hidden or unavailable, the full result appears in the conversation. `/plan show`, exports, and non-interactive tool results still include the full plan.
 
 `plan_mode_complete` uses Pi's `terminate: true` hint.
-Termination is best effort: if a model puts it in a parallel tool batch, Pi terminates the batch early only when every finalized sibling tool also terminates.
-The prompt therefore requires the completion call to be standalone and last.
+Managed-draft workflows reject nested or batched completion. In read-only workflows, termination is best effort for parallel batches, so the prompt still requires the call to be standalone and last.
 The extension deliberately does not infer completion from phrases such as “I will present the plan,” and ordinary research or clarification turns never trigger automatic retries.
 `/plan finalize` and its exact canonical finalization prompt are explicit recovery requests.
-If one of those requests ends normally without a valid structured question or completed plan, Plan mode waits for `agent_settled` and retries once with stronger tool guidance.
+With questionnaires enabled, if one of those requests ends normally without a valid structured question or completed plan, Plan mode waits for `agent_settled` and retries once with stronger tool guidance.
+In free discussion, `/plan finalize` can finish the plan or ask a remaining material question in plain text; it does not start this structured-tool retry.
 A valid question, accepted completion, user cancellation, explicit exit, workflow supersession, reload, session replacement, or shutdown cancels the retry.
 A second prose-only failure leaves Plan mode active, warns in interactive modes, and requires another explicit `/plan finalize` request.
 
-Legacy sessions and models may still submit one non-empty `<proposed_plan>` block with tags on their own lines.
-That compatibility path remains accepted, but it is not the primary workflow.
+Read-only workflows still accept one non-empty `<proposed_plan>` block with tags on their own lines. Managed drafts are finalized only by the tool, never from a prose response.
 Empty, malformed, unclosed, or multiple legacy blocks keep Plan mode active and produce a warning.
 
 After completion, `/plan` opens the ready actions when interactive UI is available.
@@ -276,14 +298,16 @@ The extension deliberately does not infer completion from assistant prose or age
 Under **Off — conversation history only**, implementation messages remain ordinary conversation history and there is no active plan for `/plan exit` to remove.
 Choosing Stay before implementation keeps the plan ready.
 Revision feedback starts another Plan-mode turn and clears the previous implementable plan until an updated completion arrives.
-For clarification-only follow-ups, the agent answers and resubmits the complete unchanged plan so it remains implementable.
+With questionnaires enabled, for clarification-only follow-ups, the agent answers and resubmits the complete unchanged plan so it remains implementable.
+Free discussion can continue in plain text and uses the same revision flow when the user sends a follow-up.
 Before saving or implementation, exit/off discards the ready plan and removes its completion result from later non-Plan model context.
 
 While Plan mode is enabled, the extension also publishes a compact status for Pi statuslines.
 With `@narumitw/pi-statusline`, this appears in the extension status area:
 
-- `plan active`: Plan mode is enabled and still gathering context or drafting a plan.
-- `plan ready`: A completed plan is stored until you implement it, export it, save it, continue planning, or exit Plan mode.
+- `plan active`: Plan mode is enabled with questionnaires available and is gathering context or drafting a plan.
+- `plan discussion`: Free discussion is active with questionnaires paused; tool permissions are unchanged.
+- `plan ready`: A completed plan is stored until you implement it, export it, save it, continue planning, or exit Plan mode; the widget still shows free discussion when active.
 - `plan saved`: One completed plan is stored outside model context in the current session until you implement or clear it.
 - `plan implementing`: The exact accepted plan is guaranteed under **Through first implementation run** or **Until manually cleared**.
 
@@ -300,6 +324,7 @@ During a guaranteed-plan implementation, it removes both the original implementa
 Plan and Normal requests share one append-only conversation.
 The extension appends one hidden, model-visible, versioned Plan contract before the first Plan prompt and one Normal contract before the first post-Plan Normal or implementation prompt.
 Ordinary linear turns do not rewrite or duplicate these contracts.
+A separate versioned interaction contract is appended when a workflow starts or the user switches between questionnaires and discussion; existing Plan contracts and conversation history are not rewritten.
 The Plan contract explains native-tool opt-in and per-call nested enforcement; this wording changes future Plan transitions without rewriting existing transition messages.
 **Implement here** retains the Plan dialogue, structured questions, tool calls, completion evidence, and `Implement the plan.` kickoff in order.
 **Start fresh and implement** is the isolation path and transfers only the approved plan plus the Normal contract to a linked session.
@@ -374,9 +399,11 @@ The optional file is read at session start and watched for changes; only an expl
 ```
 
 By default, Plan mode inherits thinking, allows active safe built-ins, uses the planning model and thinking level for fresh implementation, exports to `PLAN.md`, and relies on ordinary conversation history after implementation starts.
-The shortcut is disabled unless configured; enabling, changing, or removing it takes effect after `/reload` or restarting Pi.
-Until then, the current shortcut binding stays unchanged.
-Settings saves apply to later workflows; an active implementation keeps its captured reinjection policy.
+The existing Plan-mode toggle shortcut (`toggleShortcut`) is disabled unless configured; enabling, changing, or removing it takes effect after `/reload` or restarting Pi.
+Until then, that shortcut binding stays unchanged.
+This setting is unrelated to the conditional F2 questionnaire/discussion toggle and does not configure it.
+In the terminal UI, choose **Plan pane** to use a fullscreen split on the right (default) or left, a read-only **floating** preview in regular or fullscreen TUI, or no pane. Changes apply immediately.
+Workflow defaults apply to later workflows; an active implementation keeps its captured reinjection policy.
 The export destination affects the next export immediately.
 Inactive built-in `grep`, `find`, and `ls` must be [enabled in Pi settings](./docs/settings.md#enable-inactive-built-in-search-tools-in-pi); Plan policy only grants execution permission.
 
@@ -390,13 +417,23 @@ Invalid settings remain untouched and make Settings read-only; session-start fai
 
 Read the [settings reference](./docs/settings.md) for all accepted values, tool-policy resolution, reinjection choices, shortcut configuration, shell-override examples, and legacy-file migration.
 
+## 🚧 Limitations
+
+The Plan pane only opens when there is draft or completed content to show. Press **F4** from the main editor to hide or reopen it for the current workflow. The floating preview leaves keyboard focus in the main editor. Use the shortcut shown in its title to adjust or scroll it with the keyboard. Fullscreen also supports mouse dragging and scrolling. See [Plan pane settings](docs/settings.md#plan-pane) for keyboard controls, terminal size limits, and what stays saved. Use `/plan show` to read the completed plan without a pane.
+
+Plan mode skips unchanged session-state writes, including idle shutdown, while preserving branch-local workflow changes.
+This does not coordinate concurrent writers: do not open the same persisted session in multiple Pi processes.
+Meaningful state changes and writes from Pi or other extensions can still create a branch from an old resume position.
+Plan mode does not repair existing branches; use `/tree` to return to the conversation branch if resume shows incomplete history.
+
 ## 🧠 Codex-like behavior
 
 This extension maps Codex's `ModeKind::Plan` behavior onto Pi's extension API:
 
 - Plan mode is conversational collaboration, not TODO or progress tracking.
 - `/plan <prompt>` enters Plan mode before submitting the prompt.
-- The agent uses `plan_mode_question` for material preferences and completes with a standalone `plan_mode_complete` call instead of prose detection.
+- With questionnaires enabled, the agent uses `plan_mode_question` for material preferences; free discussion permits plain-text questions.
+- The agent completes with a standalone `plan_mode_complete` call instead of prose detection.
 - `update_plan` is blocked until the explicit implementation boundary restores Normal mode.
 - The default `clear-on-start` policy uses conversation history; `clear-after-first-run` and `keep` add exact-plan guarantees.
 - Append-only Plan and Normal contracts keep helper schemas stable, but Pi's tool policy is risk reduction rather than Codex sandbox enforcement.

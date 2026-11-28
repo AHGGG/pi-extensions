@@ -95,8 +95,14 @@ bower_components
 # Compiled binary addons (https://nodejs.org/api/addons.html)
 build/Release
 
+# npm is the repository package manager
+/bun.lock
+
 # Dependency directories
 node_modules/
+packages/*/.workspace-runtime-staging-*/
+packages/*/.workspace-runtime-backup-*/
+/packages/pi-sync-daemon/.daemon-build.json
 jspm_packages/
 
 # Snowpack dependency directory (https://snowpack.dev/)
@@ -201,6 +207,8 @@ vite.config.ts.timestamp-*
 .vite/
 
 # Project
+packages/pi-tui-kit/.kit-runtime-staging-*/
+packages/pi-tui-kit/.kit-runtime-backup-*/
 packages/pi-inspect/browser-dist/
 packages/pi-inspect/.inspect-browser-staging-*/
 packages/pi-inspect/.inspect-browser-build-test-*/

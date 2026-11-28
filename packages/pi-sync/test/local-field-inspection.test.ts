@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { inspectSync } from "@narumitw/pi-sync-daemon/engine/sync/sync-inspection";
 import { test, vi } from "vitest";
 import { createMockContext } from "../../../test/support.js";
 import type { CommandOptions } from "../src/commands/command-types.js";
@@ -9,7 +10,6 @@ import { loadConfig } from "../src/settings/config.js";
 import { localConfigPath } from "../src/settings/config-file.js";
 import { updateLocalConfig } from "../src/settings/settings-store.js";
 import { statePathForConfig } from "../src/state/sync-state-store.js";
-import { inspectSync } from "../src/sync/sync-inspection.js";
 import { push } from "../src/sync/sync-mutations.js";
 import { status } from "../src/sync/sync-queries.js";
 import { classifyObservation } from "../src/ui/sync-attention.js";
@@ -73,8 +73,10 @@ for (const [before, after, changed] of [
       );
       await status(ctx as ExtensionCommandContext, options, () => backend);
       const message = notifications.at(-1)?.message ?? "";
-      assert.match(message, new RegExp(`local changed since last sync: ${changed ? "yes" : "no"}`));
-      assert.match(message, new RegExp(`remote changed since last sync: ${changed ? "yes" : "no"}`));
+      const comparison = changed ? "changed" : "unchanged";
+      assert.ok(
+        message.includes(`Changes since last sync\n  Local: ${comparison} (1 file)\n  Remote: ${comparison}\n`),
+      );
       assert.equal(reads.mock.calls.length, 0);
       assert.equal(publication.mock.calls.length, 0);
       assert.deepEqual(await fs.readFile(statePathForConfig(config)), stateBefore);

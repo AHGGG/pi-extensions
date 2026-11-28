@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import planMode, { completePlanArguments } from "../src/plan-mode.js";
 import { restorePlanModeState } from "../src/state.js";
-import { createCustomSelectorHarness, createMockContext, createMockPi } from "./support.js";
+import { createCustomSelectorHarness, createMockContext, createMockPi, restoreMockPlanModeState } from "./support.js";
 import { renderMockWidget } from "./widget-support.js";
 
 const PLAN = `# Saved implementation plan
@@ -103,7 +103,9 @@ test("plan save exits Plan mode, restores runtime state, and keeps the plan out 
   await mock.commands.get("plan")?.handler("save", context.ctx);
 
   assert.equal(context.statuses.get("plan-mode"), "plan saved");
-  assert.match(renderMockWidget(context.widgets.get("plan-mode-plan")).join("\n"), /saved for later/i);
+  const widget = renderMockWidget(context.widgets.get("plan-mode-plan"));
+  assert.match(widget[0] ?? "", /▾ Plan mode · Saved/u);
+  assert.deepEqual(widget.slice(1), ["Use /plan to show, implement, or clear it."]);
   assert.deepEqual(mock.rawPi.getActiveTools(), ["read", "edit", "plan_mode_question", "plan_mode_complete"]);
   assert.equal(mock.thinkingLevel, "low");
   assert.equal(mock.sentUserMessages.length, 0);
@@ -159,31 +161,11 @@ test("automatic and manual ready menus expose Save for later", async () => {
   for (const automatic of [true, false]) {
     const mock = createMockPi({ activeTools: ["read", "edit"] });
     planMode(mock.pi, { readSettings: async () => ({ kind: "missing" as const }) });
+    const selections: Array<{ title: string; options: string[] }> = [];
     const context = createMockContext({
       hasUI: true,
       select: async (title: string, options: string[]) => {
-        assert.match(title, /Plan reinjection: Off; use conversation history only/i);
-        assert.deepEqual(
-          options.filter((option) => option !== "Close"),
-          automatic
-            ? [
-                "Implement here",
-                "Start fresh and implement",
-                "Export plan…",
-                "Save for later",
-                "Stay in Plan mode",
-                "Discard plan and exit",
-              ]
-            : [
-                "Show latest proposed plan",
-                "Implement here",
-                "Start fresh and implement",
-                "Export plan…",
-                "Save for later",
-                "Stay in Plan mode",
-                "Discard plan and exit",
-              ],
-        );
+        selections.push({ title, options });
         return "Save for later";
       },
     });
@@ -192,6 +174,30 @@ test("automatic and manual ready menus expose Save for later", async () => {
     if (automatic) await mock.events.get("agent_settled")?.[0]?.({}, context.ctx);
     else await mock.commands.get("plan")?.handler("", context.ctx);
 
+    assert.equal(selections.length, 1);
+    assert.match(selections[0]?.title ?? "", /Plan reinjection: Off; use conversation history only/i);
+    assert.deepEqual(
+      selections[0]?.options.filter((option) => option !== "Close"),
+      automatic
+        ? [
+            "Implement here",
+            "Start fresh and implement",
+            "Export plan…",
+            "Save for later",
+            "Stay in Plan mode",
+            "Discard plan and exit",
+          ]
+        : [
+            "Show latest proposed plan",
+            "Implement here",
+            "Start fresh and implement",
+            "Export plan…",
+            "Save for later",
+            "Switch to free discussion",
+            "Stay in Plan mode",
+            "Discard plan and exit",
+          ],
+    );
     assert.equal(context.statuses.get("plan-mode"), "plan saved");
     assert.equal(latestState(mock.entries)?.savedPlan?.plan, PLAN);
   }
@@ -250,7 +256,8 @@ test("saved Plan management can show, implement, clear, or cancel", async () => 
         assert.equal(mock.entries.length, entriesBeforeMenu);
       }
       await mock.events.get("session_shutdown")?.[0]?.({}, context.ctx);
-      assert.equal(latestState(mock.entries)?.savedPlan?.plan, PLAN);
+      assert.equal(mock.entries.length, entriesBeforeMenu);
+      assert.equal(restoreMockPlanModeState(mock, [savedEntry]).savedPlan?.plan, PLAN);
     } else if (scenario.expected === "history") {
       assert.equal(context.statuses.get("plan-mode"), undefined);
       assert.match(mock.sentUserMessages.at(-1)?.text ?? "", /Saved implementation plan/);
@@ -405,7 +412,8 @@ test("saved Plan implementation preflight retains state on auth failure or sessi
   resolveAuth({ ok: true });
   await pendingImplementation;
   assert.equal(replaced.sentUserMessages.length, 0);
-  assert.equal(latestState(replaced.entries)?.savedPlan?.plan, PLAN);
+  assert.deepEqual(replaced.entries, []);
+  assert.equal(restoreMockPlanModeState(replaced, [savedEntry]).savedPlan?.plan, PLAN);
 });
 
 test("saved Plan survives resume and blocks replacement workflows", async () => {
@@ -432,7 +440,8 @@ test("saved Plan survives resume and blocks replacement workflows", async () => 
   assert.equal(context.statuses.get("plan-mode"), "plan saved");
   assert.match(context.notifications.at(-1)?.message ?? "", /implement or clear/i);
   await mock.events.get("session_shutdown")?.[0]?.({}, context.ctx);
-  assert.equal(latestState(mock.entries)?.savedPlan?.plan, PLAN);
+  assert.deepEqual(mock.entries, []);
+  assert.equal(restoreMockPlanModeState(mock, [savedEntry]).savedPlan?.plan, PLAN);
 });
 
 test("saved Plan no-UI management is observable without changing state", async () => {
@@ -476,7 +485,8 @@ test("saved Plan no-UI management is observable without changing state", async (
     assert.equal(context.statuses.get("plan-mode"), "plan saved");
     assert.deepEqual(mock.rawPi.getActiveTools(), STABLE_READ_EDIT_TOOLS);
     await mock.events.get("session_shutdown")?.[0]?.({}, context.ctx);
-    assert.equal(latestState(mock.entries)?.savedPlan?.plan, PLAN);
+    assert.deepEqual(mock.entries, []);
+    assert.equal(restoreMockPlanModeState(mock, [savedEntry]).savedPlan?.plan, PLAN);
   }
 });
 
@@ -545,7 +555,8 @@ test("session shutdown disposes a saved Plan menu without a late transition", as
   assert.ok(menuHarness);
   assert.equal(context.statuses.get("plan-mode"), undefined);
   assert.deepEqual(mock.rawPi.getActiveTools(), STABLE_READ_EDIT_TOOLS);
-  assert.equal(latestState(mock.entries)?.savedPlan?.plan, PLAN);
+  assert.deepEqual(mock.entries, []);
+  assert.equal(restoreMockPlanModeState(mock, [savedEntry]).savedPlan?.plan, PLAN);
   assert.equal(mock.sentMessages.length, 0);
   assert.equal(mock.sentUserMessages.length, 0);
 });

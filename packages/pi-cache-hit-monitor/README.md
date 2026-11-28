@@ -42,6 +42,10 @@ This extension reads usage and model metadata already present in the active Pi s
 Run `/cache-hit-monitor` in TUI or RPC mode to show the widget.
 Run the same command again to hide it.
 The widget updates when the provider reports usage and is removed when the session shuts down.
+In fullscreen TUI mode, click anywhere in **Cache hit monitor** to collapse or expand it without moving keyboard focus.
+The divider retains the live request number, waiting state, or aggregate-only state while collapsed.
+The expanded body keeps provider/model labels and metrics; formulas remain in this reference and RPC output.
+Updates keep the collapse state. Hide and show it with `/cache-hit-monitor` to restore the body with the keyboard; a new session resets the state.
 
 ## 💬 Commands
 
@@ -55,7 +59,7 @@ It accepts no arguments, supports TUI and RPC modes, and rejects print and JSON 
 - `loss` is only the downward part of that hit-rate change.
 - `uncached` is the latest `input` share and token count.
 - `eligible` is the smaller prompt-token count between the previous and current request.
-- `re-billed` estimates reusable-prefix tokens not covered by the current `cacheRead` count.
+- `re-billed` estimates reusable-prefix tokens not covered by the current `cacheRead` count: `max(0, min(previous prompt, current prompt) - current cacheRead)`.
 - `cache saved` estimates the price difference between uncached input and cache-read pricing.
 - `miss premium` estimates the extra price of re-billed tokens compared with cache-read pricing.
 - `start gap` is the elapsed time between the previous and current provider request start timestamps.
@@ -71,7 +75,8 @@ When aggregate usage omits cache accounting, the request count, tokens, and prom
 While visible, the widget updates from `message_update` as soon as the provider reports usage and finalizes on `message_end`.
 Cache comparisons reset across compaction and branch-summary boundaries because those events create a new cache prefix epoch, while session totals continue to include usage records visible on the active branch.
 The extension rebuilds state after session start, compaction, tree navigation, and `agent_settled`, and also reconciles the branch whenever the widget is shown.
-An idle warm that completes while the widget is already visible appears at the next deterministic lifecycle event or after hiding and showing the widget; Pi does not expose a public warm-completion event.
+An idle warm that completes while the widget is already visible appears at the next deterministic lifecycle event or after hiding and showing the widget; Pi's extension API does not expose a warm-completion event.
+See the [cache accounting decision](https://github.com/narumiruna/pi-extensions/blob/main/docs/adr/0005-pi-cache-hit-monitor-confirmed-usage.md) for the rationale.
 The extension clears its widget during session replacement and shutdown and ignores events from stale sessions.
 
 ## 🔒 Security and privacy

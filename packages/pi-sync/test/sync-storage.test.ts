@@ -5,16 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import { test, vi } from "vitest";
-import { createMockContext, createMockPi } from "../../../test/support.js";
+import { backupLocal, doctor } from "@narumitw/pi-sync-daemon/engine/sync/sync-operations";
+import { test } from "vitest";
+import { createMockContext } from "../../../test/support.js";
 import { S3Client } from "../src/backends/s3/s3-client.js";
 import { loadPartialConfig } from "../src/settings/config.js";
 import { localConfigPath } from "../src/settings/config-file.js";
 import { configuredSessionDir } from "../src/snapshot/session-paths.js";
-import { lockFileExists, readLock, withLock } from "../src/state/lock.js";
+import { lockFileExists, readLock, unlock, withLock } from "../src/state/lock.js";
 import { ensureStateDir, lockPath, readState } from "../src/state/sync-state-store.js";
-import { backupLocal } from "../src/sync/sync-operations.js";
-import sync, {
+import {
   appliedFileHashMap,
   canPullRemoteSessionsOnFirstSync,
   canPullRemoteSettingsOnFirstSync,
@@ -32,8 +32,9 @@ import sync, {
   settingsHashMap,
   snapshotWithoutSessions,
 } from "../src/sync.js";
-
 import { requiredConfig, snapshot, v3S3Settings, withEnv, withTempHome } from "./helpers.js";
+import { MemorySyncBackend } from "./memory-sync-backend.js";
+import { mergeOptions } from "./merge-options.js";
 import { writeOldLock } from "./old-lock-helper.js";
 
 initTheme("dark", false);
@@ -507,8 +508,6 @@ test("getBuffer throws after retrying a persistently empty R2 response body", as
 test("old unreadable locks require explicit stale unlock before recovery", async () => {
   await withTempHome(async () => {
     await ensureStateDir();
-    const mock = createMockPi();
-    sync(mock.pi);
     const { ctx } = createMockContext({ hasUI: true });
 
     for (const contents of ["", "{not valid json"]) {
@@ -523,7 +522,7 @@ test("old unreadable locks require explicit stale unlock before recovery", async
       assert.equal(ran, false);
       assert.equal(await lockFileExists(), true);
 
-      await mock.commands.get("sync")?.handler("unlock --stale", ctx);
+      await unlock(ctx, { ...mergeOptions, stale: true });
       assert.equal(await lockFileExists(), false);
       assert.equal(await withLock("test", async () => "ok"), "ok");
     }
@@ -584,15 +583,13 @@ test("unlock keeps a fresh unreadable lock unless stale removal is explicit", as
   await withTempHome(async () => {
     await ensureStateDir();
     writeFileSync(lockPath(), "");
-    const mock = createMockPi();
-    sync(mock.pi);
     const { ctx, notifications } = createMockContext({ hasUI: true });
 
-    await mock.commands.get("sync")?.handler("unlock", ctx);
+    await unlock(ctx, { ...mergeOptions, stale: false });
     assert.equal(await lockFileExists(), true);
     assert.match(notifications.at(-1)?.message ?? "", /unreadable/);
 
-    await mock.commands.get("sync")?.handler("unlock --stale", ctx);
+    await unlock(ctx, { ...mergeOptions, stale: true });
     assert.equal(await lockFileExists(), false);
     assert.match(notifications.at(-1)?.message ?? "", /Removed unreadable/);
   });
@@ -621,10 +618,8 @@ test("stale unlock rechecks unreadable metadata before removing it", async () =>
     }) as typeof fs.readFile;
 
     try {
-      const mock = createMockPi();
-      sync(mock.pi);
       const { ctx, notifications } = createMockContext({ hasUI: true });
-      await mock.commands.get("sync")?.handler("unlock --stale", ctx);
+      await unlock(ctx, { ...mergeOptions, stale: true });
 
       assert.equal(await lockFileExists(), true);
       assert.match(notifications.at(-1)?.message ?? "", /not stale|still live/);
@@ -651,11 +646,9 @@ test("unlock cannot remove the lock for an active guarded sync", async () => {
     });
     await started;
 
-    const mock = createMockPi();
-    sync(mock.pi);
     const { ctx, notifications } = createMockContext({ hasUI: true });
     try {
-      await mock.commands.get("sync")?.handler("unlock --stale", ctx);
+      await unlock(ctx, { ...mergeOptions, stale: true });
       assert.equal(await lockFileExists(), true);
       assert.match(notifications.at(-1)?.message ?? "", /currently running/);
     } finally {
@@ -679,11 +672,9 @@ test("unlock reports when a dead owner's guard is still expiring", async () => {
       }),
     );
     mkdirSync(`${lockPath()}.guard`);
-    const mock = createMockPi();
-    sync(mock.pi);
     const { ctx, notifications } = createMockContext({ hasUI: true });
 
-    await mock.commands.get("sync")?.handler("unlock --stale", ctx);
+    await unlock(ctx, { ...mergeOptions, stale: true });
     assert.equal(await lockFileExists(), true);
     assert.match(notifications.at(-1)?.message ?? "", /owner exited.*guard expires/);
   });
@@ -750,84 +741,35 @@ test("readLock treats empty, whitespace, and corrupt lock files as absent", asyn
   });
 });
 
-test("doctor warns when lock metadata is unreadable", async () => {
-  await withTempHome(async () => {
+test.each([
+  ["unreadable", /Operation lock: unreadable/u, "warning"],
+  ["guard", /Operation lock: guard active.*metadata/u, "warning"],
+  ["stale", /Operation lock: stale.*\/sync unlock --stale/u, "warning"],
+  ["live", /Operation lock: held by PID/u, "info"],
+  ["free", /Operation lock: free/u, "info"],
+] as const)("compatibility doctor reports %s lock state", (kind, expected, level) =>
+  withTempHome(async () => {
     await ensureStateDir();
-    writeFileSync(lockPath(), "{broken");
-    const mock = createMockPi();
-    sync(mock.pi);
+    writeFileSync(localConfigPath(), JSON.stringify(v3S3Settings()), { mode: 0o600 });
+    if (kind === "unreadable") writeFileSync(lockPath(), "{broken");
+    else if (kind === "guard") mkdirSync(`${lockPath()}.guard`);
+    else if (kind === "stale" || kind === "live") {
+      writeFileSync(
+        lockPath(),
+        JSON.stringify({
+          id: `${kind}-owner`,
+          pid: kind === "live" ? process.pid : 2_147_483_647,
+          command: "sync",
+          startedAt: new Date().toISOString(),
+        }),
+      );
+    }
     const { ctx, notifications } = createMockContext({ hasUI: true });
-
-    await mock.commands.get("sync")?.handler("doctor", ctx);
-    assert.match(notifications.at(-1)?.message ?? "", /lock: unreadable/);
-    assert.equal(notifications.at(-1)?.level, "warning");
-  });
-});
-
-test("doctor warns when a lock guard is active without metadata", async () => {
-  await withTempHome(async () => {
-    await ensureStateDir();
-    mkdirSync(`${lockPath()}.guard`);
-    const mock = createMockPi();
-    sync(mock.pi);
-    const { ctx, notifications } = createMockContext({ hasUI: true });
-
-    await mock.commands.get("sync")?.handler("doctor", ctx);
-    assert.match(notifications.at(-1)?.message ?? "", /lock: guard active.*metadata/);
-    assert.equal(notifications.at(-1)?.level, "warning");
-  });
-});
-
-test("doctor warns when a valid lock owner has exited", async () => {
-  await withTempHome(async () => {
-    await ensureStateDir();
-    writeFileSync(
-      lockPath(),
-      JSON.stringify({
-        id: "dead-owner",
-        pid: 2_147_483_647,
-        command: "sync",
-        startedAt: new Date().toISOString(),
-      }),
-    );
-    const mock = createMockPi();
-    sync(mock.pi);
-    const { ctx, notifications } = createMockContext({ hasUI: true });
-
-    await mock.commands.get("sync")?.handler("doctor", ctx);
-    assert.match(notifications.at(-1)?.message ?? "", /lock: stale.*\/sync unlock --stale/);
-    assert.equal(notifications.at(-1)?.level, "warning");
-  });
-});
-
-test("doctor reports live and free lock states", async () => {
-  using _fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
-  await withTempHome(async () => {
-    await ensureStateDir();
-    writeFileSync(localConfigPath(), JSON.stringify(v3S3Settings()));
-    writeFileSync(
-      lockPath(),
-      JSON.stringify({
-        id: "live-owner",
-        pid: process.pid,
-        command: "sync",
-        startedAt: new Date().toISOString(),
-      }),
-    );
-    const mock = createMockPi();
-    sync(mock.pi);
-    const { ctx, notifications } = createMockContext({ hasUI: true });
-
-    await mock.commands.get("sync")?.handler("doctor", ctx);
-    assert.match(notifications.at(-1)?.message ?? "", /lock: held by pid/);
-    assert.equal(notifications.at(-1)?.level, "info");
-
-    await fs.rm(lockPath());
-    await mock.commands.get("sync")?.handler("doctor", ctx);
-    assert.match(notifications.at(-1)?.message ?? "", /lock: free/);
-    assert.equal(notifications.at(-1)?.level, "info");
-  });
-});
+    await doctor(ctx, mergeOptions, () => new MemorySyncBackend());
+    assert.match(notifications.at(-1)?.message ?? "", expected);
+    assert.equal(notifications.at(-1)?.level, level);
+  }),
+);
 
 test("malformed non-lock JSON remains an explicit error", async () => {
   await withTempHome(async (agentDir) => {

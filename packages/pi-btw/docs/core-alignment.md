@@ -4,7 +4,57 @@
 
 BTW keeps its side-thread policy separate from Pi's renderer and Kit's shared screens.
 Local improvements do not remove the need for a public Pi workspace API.
-The contracts below are proposals, not available Pi APIs. No external issue, core change, or publication is implied.
+The upstream Pi contracts below are proposals, not available Pi APIs. No external issue, core change, or publication is implied.
+
+## Shared physical handoff extraction
+
+The Kit `createFullscreenHandoff()` resource shares only terminal entry, native drain, stop/start, owned-overlay hiding, and restoration. BTW retains its multi-screen context adapter, private split-pane layout integration, input priority, paste handling, selection/copy, root cancellation, main-thread updates, bring-to-main, and queued settings writes.
+
+The [retained shared matrix and verification record](https://github.com/narumiruna/pi-extensions/blob/main/packages/pi-tui-kit/docs/fullscreen-handoff.md) records two-consumer admission with Starship, lifecycle regressions, artifact and PTY smokes, dependency propagation, and exact-artifact release guards. Historical checks below do not replace the shared resource's evidence. The proposed Pi workspace-composition API remains necessary.
+
+Pi's official [TUI guidance](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/tui.md) advises against a second terminal renderer. BTW intentionally deviates: a second TUI instance exists, but only one renderer actively owns the shared terminal. Extracting the physical lifecycle into Kit does not make that deviation officially supported or remove private layout access from BTW.
+
+## Command and workspace lifetimes
+
+A split workspace releases Pi's command wait after its first non-overlay root mounts, receives focus, and requests rendering.
+This lets Pi's idle loop consume main-pane submissions without closing BTW; the streaming path keeps Pi's normal steering behavior.
+The initial manager, fullscreen-only workspace, and floating window remain modal.
+
+The floating layout stays on Pi’s existing renderer through `ctx.ui.custom({ overlay: true })`; it does not participate in the terminal handoff. One owned overlay hosts the composer, answering view, and review pages. The [Kit floating frame](https://github.com/narumiruna/pi-extensions/blob/main/packages/pi-tui-kit/docs/api.md#floating-frame) owns the rectangle, border, and drag regions, and reports the inner viewport. BTW’s page adapter adds the existing three reserved editor rows for legacy page layouts; that offset is not part of the Kit API. A page change keeps window geometry; closure or Pi-driven disposal cancels the active page and prevents late factories from mounting.
+
+Command completion does not end resource ownership.
+`BtwSessionLifetime` still tracks the complete UI task and drains retained thread work and settings writes during shutdown.
+The active-command guard lasts through cleanup, so another invocation cannot overlap a manager, startup, live workspace, or restoration.
+Startup failures propagate through Pi's command handler; failures after split readiness produce sanitized notifications only while the owning session remains active.
+Cancellation or a late factory cannot publish readiness for a disposed workspace.
+
+```mermaid
+sequenceDiagram
+    participant Pi as Pi idle input loop
+    participant Command as BTW command
+    participant View as BTW split workspace
+    participant Lifetime as BTW session lifetime
+    Pi->>Command: Await command handler
+    Command->>Lifetime: Track complete workspace task
+    Command->>View: Mount and focus split
+    View-->>Command: onSplitReady, once
+    Command-->>Pi: Command wait completes
+    Pi->>Pi: Consume main submissions normally
+    Note over View,Lifetime: Workspace task stays session-owned
+    alt Normal close
+        View->>View: Restore terminal owner
+        View-->>Lifetime: Complete workspace task
+    else Session shutdown
+        Lifetime->>View: Abort and drain owned work
+        View->>View: Restore only when permitted
+        View-->>Lifetime: Cleanup completes
+    end
+```
+
+`btw-lifecycle.test.ts` verifies the separate completion boundaries, startup overlap, error visibility, stale readiness, and shutdown draining.
+`fullscreen-ui.test.ts` verifies readiness ordering, one-time publication, failed mounting/focus, and late factories.
+The local-provider `fullscreen-handoff-smoke.py` routes verify main-provider completion before BTW closes and use `agent_settled` for the final-idle barrier.
+These checks retain the private-layout and shared-terminal limits below; readiness is not a physical-terminal visual acceptance signal.
 
 ## Evidence boundary
 
@@ -242,7 +292,13 @@ These steps define contract tests, not instructions to open a live provider or i
 
 The Pi core maintainer owns API design, implementation, tests, and publication after repository-owner approval.
 A later authorized BTW migration must pass the existing native-dispatch and terminal-restoration regressions before removing the workaround.
-No new Kit API or raised BTW dependency floor is required for this handoff.
+No new Kit API or raised BTW dependency floor was required for that upstream API proposal. The separate shared physical-handoff extraction above must require the Kit release that first contains its API before dependent publication.
+
+## Idle main-submission verification
+
+The idle-submission fix merged as `bab4b678` for issue #1752. Its four manager/direct and left/right readiness regressions failed against the original implementation and passed with the fix; all 751 BTW tests passed at that checkpoint. The Unix local-provider PTY matrix passed all 22 cases, and its original six-case matrix also passed. Native Windows ConPTY passed six right-pane cases at 140-by-40 with default F6, covering regular/fullscreen parents and idle manager, idle direct, and gated-streaming openings. Each main request completed and reached `agent_settled` before BTW closed; restored input and shutdown passed.
+
+That implementation also passed package-directory RPC loading, generated-entry/lazy-boundary tests, pack inspection, and the asynchronous ownership/settings/terminal semantic audit. Its unfiltered root suite had one reproduced unchanged Starship failure; that historical failure was disclosed, not waived. At repository baseline `01525ffe`, sequential `npm run check` and full `npm test` passed: 947 files, 21,379 tests, 34 skips, and no unhandled errors. The completed idle-submission plan is removed; these results retain its evidence without claiming physical-terminal, IME, clipboard, or visual acceptance. The manual terminal handoff below still applies, and publication requires separate approval.
 
 ## Verification and remaining acceptance
 

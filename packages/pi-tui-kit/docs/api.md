@@ -13,6 +13,8 @@
 - [Mermaid Markdown transformers](#mermaid-markdown-transformers)
 - [Standard screens](#-standard-screens)
 - [Runtime and mode behavior](#-runtime-and-mode-behavior)
+- [Floating frame](#floating-frame)
+- [Fullscreen terminal handoff](#fullscreen-terminal-handoff)
 - [Ownership boundary](#-ownership-boundary)
 - [Testing entrypoint](#-supported-testing-entrypoint)
 - [Public API and compatibility history](#-public-api)
@@ -46,23 +48,39 @@ When the available width cannot preserve the requested padding, the component re
 
 ## 📊 Editor status widgets
 
-Use `EditorStatusWidget` as a width-safe presentation frame for passive status or progress rows near Pi's editor.
-The component renders the standard `borderMuted` top rule and truncates every extension-owned body row to the available terminal width.
-The consumer continues owning widget keys, placement, snapshots, body formatting, terminal-text sanitization, RPC publication, refresh scheduling, and session lifecycle.
-The body renderer receives a normalized non-negative integer width and runs on every render, so it can wrap or style content before the final width guard.
+Use `EditorStatusWidget` as a width-safe frame for status or progress rows near Pi's editor.
+Supply `name` to put a sanitized name in the full-width `borderMuted` divider: `─ ▾ Progress ───`.
+Supply short, unstyled `summary` text to show current counts or state on the same row: `─ ▾ Progress · 1/4 complete ───`.
+A `summary` getter can read current owner state. The summary is sanitized at render time and remains visible when collapsed.
+Keep details and safety messages in the body; do not repeat the widget name or summary there.
+In fullscreen mode, an unmodified primary-button click anywhere in the widget, including body rows and blank columns, collapses it to one named divider: `─ ▸ Progress ───`.
+Click anywhere on that divider to restore the latest body. The control does not take keyboard focus.
+Press, drag, and release remain native for text selection and copy. A click needs a prior eligible press with matching local and screen geometry.
+Unchanged selection redraws preserve the press; invalidation, changed output, disposal, or moved geometry cancels it.
+Unnamed widgets keep the original passive frame.
+
+The consumer owns widget keys, placement, snapshots, body formatting, terminal-text sanitization, RPC publication, refresh scheduling, and session lifecycle.
+Pass an owner-local `state: { collapsed: false }` across replacement components to preserve disclosure through updates; use a new state for a new session.
+`setCollapsed(boolean)` supplies the owner keyboard-action path and returns whether the state changed; request a host render after a change.
+Regular mode leaves mouse input to the terminal. Keep an owner keyboard restore path available in both modes.
+Forward `handleMouse()` and `dispose()` when wrapping this component.
+The body renderer receives a normalized non-negative integer width and runs only while expanded, so restoration uses current data.
 
 ```ts
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { EditorStatusWidget } from "@narumitw/pi-tui-kit/editor-status-widget";
 
-export function publishProgress(ctx: ExtensionContext, lines: readonly string[]) {
+export function publishProgress(ctx: ExtensionContext, lines: readonly string[], state: { collapsed: boolean }) {
   const snapshot = [...lines];
   ctx.ui.setWidget(
     "example:progress",
     (_tui, theme) =>
       new EditorStatusWidget({
+        name: "Progress",
+        summary: "1/4 complete",
+        state,
         theme,
-        renderBody: (width) => snapshot.map((line) => theme.fg("muted", line)),
+        renderBody: () => snapshot.map((line) => theme.fg("muted", line)),
       }),
     { placement: "aboveEditor" },
   );
@@ -72,6 +90,12 @@ export function publishProgress(ctx: ExtensionContext, lines: readonly string[])
 `EditorStatusWidget` treats body rows as terminal-formatted display text and does not sanitize or wrap them.
 Sanitize untrusted values before styling or width-sensitive formatting, and perform product-specific wrapping in `renderBody()`.
 Publish plain string arrays separately when an extension supports Pi RPC widgets because RPC ignores component factories.
+
+Optional focused helpers provide stable publication (`createEditorStatusPublisher`), session-local view transitions (`createEditorStatusView`), and bounded whole-snapshot items (`createEditorStatusCollection`).
+Their subpaths are `editor-status-publisher`, `editor-status-view`, and `editor-status-collection`; the same functions and types are available from the root export.
+The publisher retains visible TUI components and adapts RPC snapshots, while owners keep data, settings, timing, events, and priority policy.
+See [editor status presentation](./editor-status-presentation.md) for ownership, exact event semantics, capacity failures, two-consumer admission, recovery, and terminal/release limits.
+No `upsert`, `push`, `append`, shared registry, or sidebar API is provided.
 
 ## Bounded frames
 
@@ -118,18 +142,42 @@ const nativeRows = new Map(frame.contentRows.map(({ frameIndex, contentIndex }) 
 
 Both indexes are zero-based. `contentIndex` always refers to the original `content` array, not a setting or selection item. `frameIndex` refers to the returned `lines`. Titles, rules, context, hints, and inserted separator rows have no mapping. Blank content rows are mapped in full layouts but omitted when compacting; duplicate text never merges row identities. A zero-width layout can retain row mappings while its lines are empty. A zero-height layout has neither lines nor mappings.
 
-Rebuild the map after each render or resize and clear stale geometry on invalidation or input changes. The caller still validates bounds, translates coordinates, preserves native press/click/drag semantics, and owns focus and terminal reservations. This API does not sanitize content or create a mouse router.
+Rebuild the map after each render or resize and clear stale geometry on invalidation or input changes. This layout API does not sanitize content or route mouse events.
+
+### Framed native settings mouse routing
+
+Use `createFramedSettingsMouseRouter(dispatch)` when a custom frame wraps a native `SettingsList`. Create one router per mounted list. `setLayout()` takes the painted width, the number of rows returned by the unframed native list, and the current row mapping. If the frame adds headings or removes native rows, omit the headings and remap `contentIndex` to the original native row before passing the mapping to the router.
+
+```ts
+import type { SettingsList } from "@earendil-works/pi-tui";
+import { createFramedSettingsMouseRouter, type BoundedFrameLayout } from "@narumitw/pi-tui-kit";
+
+function routeSettingsMouse(list: SettingsList) {
+  const router = createFramedSettingsMouseRouter((event) => list.handleMouse(event));
+  return {
+    publishLayout(frame: BoundedFrameLayout, width: number, nativeHeight: number) {
+      router.setLayout({ width, nativeHeight, rows: frame.contentRows });
+    },
+    handleMouse: router.handleMouse,
+    clear: router.clear,
+  };
+}
+```
+
+`handleMouse()` ignores unmapped rows and out-of-width events. It preserves the input event except for the translated `y`, `width`, and `height`, then returns the native result unchanged. As in Pi, a press is handled if its result sets `handled`, `focus`, or `capture` to true. A left click without a handled press first sends a left press at the clicked row so the list cannot activate a stale pressed item. If that press calls `clear()`, the router does not forward the click. Publishing a layout after a redraw does not end a gesture. Call `clear()` when input, invalidation, a submenu transition, or disposal makes the painted geometry obsolete. The wrapper still owns redraw requests, focus, terminal reservations, and any session or save guards.
 
 ## Configured keys
 
 Use `canonicalizeConfiguredKey(value)` to validate a configured key identifier and obtain a canonical `KeyId`, or `undefined` for an invalid value. It normalizes case to native `KeyId` spelling (including `pageUp` and `pageDown`), normalizes `esc`/`return` aliases, and orders modifiers while retaining literal `+` keys such as `ctrl++`. It rejects invalid or repeated modifiers and unsupported base/modifier combinations; it does not trim or repair input.
 
 ```ts
-import { canonicalizeConfiguredKey } from "@narumitw/pi-tui-kit";
+import { canonicalizeConfiguredKey } from "@narumitw/pi-tui-kit/key-syntax";
 
 const key = canonicalizeConfiguredKey("ALT+CTRL++"); // "ctrl+alt++"
 const invalid = canonicalizeConfiguredKey("ctrl+ctrl+x"); // undefined
 ```
+
+The `key-syntax` entrypoint exports the same function as the Kit root without loading any runtime dependencies. Use it in startup code that only needs syntax validation.
 
 This is configured-key syntax, not raw terminal-event decoding. Use Pi's `matchesKey()` or the injected keybinding manager for dispatch. Canonical equality does not establish input equivalence, conflict freedom, availability, or reachability. Native legacy aliases, logical/physical shifted symbols, keyboard layouts, terminal modes, and earlier listeners can give different names the same input.
 
@@ -594,6 +642,9 @@ It retains asynchronous creation even when Pi closes the dialog before the facto
 Accepted completion aborts the interaction signal immediately, including when `complete()` is called inside the factory.
 A rejection during creation, disposal, or pending-work draining matching that signal's reason, directly or through an `AbortError` cause, preserves the accepted result after draining; unrelated initialization and cleanup errors remain reportable.
 The consumer still owns the component, its Back/Close value, and every domain side effect.
+Host-owned disposal settles the runner locally without calling Pi's completion callback: this preserves sibling cleanup and prevents an obsolete editor draft from being restored after reset.
+Disposal errors cannot interrupt host teardown; current-owner errors are reported after pending work drains, while stale-owner errors remain suppressed.
+Supply an owner signal that aborts on session replacement, reload, and shutdown, including while an asynchronous factory is still pending.
 Async factories and pending work must honor the supplied signal; the helper drains them but does not hide uncooperative work behind a timeout.
 
 Use `sanitizeTerminalText()` when a specialized component must place an untrusted model label, path, or other value on one terminal line.
@@ -629,6 +680,7 @@ import { runCustomInteraction } from "@narumitw/pi-tui-kit";
 const result = await runCustomInteraction<{ kind: "back" | "close" }>(ctx, {
   signal: currentSessionSignal(),
   isCurrent: () => generation === currentGeneration(),
+  blocked: { kind: "question", message: "Choose a response" },
   create: ({ keybindings, signal, complete }) => ({
     render: () => [signal.aborted ? "Closing…" : "Specialized view"],
     invalidate() {},
@@ -725,7 +777,9 @@ They remain separate so a custom or legacy current value can focus a safe fallba
 A confirmed row invokes the screen action with its raw `itemId`; moving the cursor only changes selected details.
 Rejected or thrown actions retain the selection.
 Disabled rows stay focusable for their explanation but never invoke the action.
-Action and choice screens wrap the selected description below the list when it does not fit inline.
+Action and choice screens mark clipped names with an ellipsis and wrap the complete selected label below the list when it does not fit inline.
+Choices use adaptive primary columns and preserve the textual current marker when enough cells remain for both it and a label fragment.
+The selected description also wraps below the list when it does not fit inline.
 At constrained heights, the selected row takes priority; a filtered empty state keeps its recovery guidance ahead of the search field.
 RPC flattens choice rows to unique dialog labels while preserving raw identity.
 
@@ -758,6 +812,7 @@ const profileScreen = {
 Set `enableSearch: true` when a choice list needs local filtering, and provide optional `searchText` for safe aliases or metadata that should not be rendered.
 TUI fuzzy-searches sanitized labels, descriptions, and explicit search text.
 It preserves raw stable IDs, query and selection after a rejected action, disabled explanations, and IME focus.
+A muted count below the query shows the catalog total or filtered results, separately from cursor position.
 Details and raw IDs are not searched implicitly.
 RPC deliberately keeps one deterministic unfiltered selector and ignores interactive search metadata.
 
@@ -767,6 +822,8 @@ Use standalone `runLiveChoice()` when its list-and-shortcut contract fits; keep 
 Browse rows only reveal information and never invoke domain actions. An exact detail document can opt into the separate [full-source copy callback](#full-source-document-copy).
 TUI fuzzy-searches each sanitized label, textual `statusText`, description, and optional non-rendered `searchText`.
 Enter opens an adaptive scrolling detail view; Escape returns to the list without losing the query or selected raw id, then returns to the parent, while Ctrl+C closes the menu.
+List rows reserve name cells before bounding status text, and mark clipped names or status with an ellipsis.
+Query editing remains available when a constrained height hides the search field, but the hidden field has no cursor or focus.
 Omitted or `"adaptive"` viewport size uses the live terminal row budget; a positive number caps item rows without disabling terminal bounds.
 RPC intentionally keeps one deterministic unfiltered list, then presents bounded detail pages; `searchText` is never rendered.
 Set `enableDetailSearch: true` to add literal, case-insensitive search over the displayed legacy or exact detail text in TUI mode.
@@ -829,7 +886,9 @@ Use `choice` when confirmation invokes a domain action; use `browse` when select
 Domain status meaning, catalog construction, and data freshness remain consumer-owned.
 
 TUI settings screens retain the extension title and supporting context above Pi's familiar search field.
-They use aligned label and value columns, a ten-row viewport, a position indicator, a selected-row description, and a keyboard hint.
+They use width-bounded aligned label and value columns, a ten-row viewport, a position indicator, selected-row context, and a keyboard hint.
+Values retain space at narrow widths; clipped selected labels or values appear in full below the list when height permits, followed by the description.
+Rows below six columns prioritize the cursor and label rather than attempting two columns.
 Typing fuzzy-filters labels, arrows navigate, and Enter or Space changes the selected value.
 Changes save immediately, so Back or Close never implies rollback.
 The embedded search input forwards focus for IME positioning.
@@ -1013,8 +1072,9 @@ The Kit does not create lifecycle ownership for the extension.
 ### Fullscreen input and custom UI limits
 
 Kit screens replace Pi's editor area; they do not own the fullscreen transcript or its layout root.
-Pi processes fullscreen transcript actions before replacement-component input, including default PageUp/PageDown, Ctrl+Home/Ctrl+End, and transcript search.
-Use arrows for Kit document navigation, or configure non-conflicting host viewport bindings when document paging is required.
+Action, choice, settings, multi-select, browse, live-choice, and model/thinking list screens capture viewport input through Pi's `Component.capturesViewportInput` contract. Default PageUp/PageDown and configured selection paging keys reach these lists instead of scrolling the transcript. Browse keeps capture while displaying an item's detail.
+`runCustomInteraction()` forwards the component's current capture value; it does not enable capture for arbitrary components. Standalone document reviews, text inputs, questionnaires, and task screens retain their existing transcript routing. Use arrows or non-conflicting host viewport bindings for standalone document paging.
+Pi still handles native transcript search before viewport capture. Key hints exclude native search and debug conflicts, and exclude transcript viewport bindings when the screen does not capture them.
 Plain Home/End remain available to the focused component, including its search input.
 A focused Pi overlay can own viewport input until its owner explicitly transfers focus.
 Kit does not override these host decisions or expose overlay options through `runCustomInteraction()`.
@@ -1023,9 +1083,34 @@ Host-owned Space also suppresses the local document-search hint.
 Other extensions can install earlier input listeners that Pi does not expose through a public ownership API; Kit cannot predict those listeners.
 The [selector and host-input audit](./core-alignment-audit.md) records native dispatch evidence and retained cross-mode contracts.
 
-Custom Kit interactions do not currently receive the blocked program-status reporting provided by Pi's native dialogs.
-Kit does not emit terminal program-status codes on Pi's behalf.
+`runCustomInteraction()` and `runQuestionnaire()` accept optional `blocked: { kind, message }` metadata for inline components that wait for an answer.
+The consumer chooses `kind` (`question`, `permission`, or `auth`) and a short message; keep answers, editor contents, secrets, and other sensitive text out of it.
+Notes template editing, Progress settings, and Plan questions supply this same native descriptor through these adapters; their content and waiting policy remain extension-owned.
+Pi reports it only after the component mounts, restores the previous dialog or activity status on close, and clears it on host reset.
+Loaders, active generation, and interactions without this option remain unmarked. Menus and other adapters do not infer waiting policy.
+Pi 1.5 or later and a terminal with program-status support are required for reporting; older runtime hosts ignore the extra option and keep their prior UI behavior. TypeScript consumers need Pi typings that include `custom().blocked`.
+Pi ignores blocked metadata on overlays; Kit does not expose overlay options or emit terminal status codes itself.
+RPC questionnaires retain native dialog status; print and JSON behavior is unchanged.
+This option does not change footer prompt events or repair a host runner's unresolved custom-prompt span after dispose-only teardown.
 Review screens return no rows for non-positive or non-finite widths and rebuild their display caches on theme invalidation; raw document content remains unchanged.
+
+### Floating frame
+
+Import `FloatingFrame` from `@narumitw/pi-tui-kit/floating-frame` (also available from the root). It renders a bordered, movable, resizable component without taking ownership of the terminal or of the interaction that mounts it. The focused import depends only on Pi TUI.
+
+- Supply the live terminal size (or the part available to the overlay), initial bounds, minimum size, title, and theme callbacks. `bounds` returns the current terminal-relative rectangle; `viewport` gives the inner columns and rows. `body.render(viewport)` receives the inner size at render time. The frame clips and pads its body without modifying the returned lines.
+- Pass the original `frame.overlayOptions` to Pi’s overlay API: its geometry fields are live getters, so do not copy them into a snapshot. Use Pi’s `nonCapturing` option for a passive window. For `ctx.ui.custom()`, keep the owned handle for focus/visibility and close with `done()`. The frame does not start, stop, or close an overlay.
+- Translate the consumer’s active keys into `frame.move(dx, dy)` and `frame.resize(dx, dy)`; values are cell deltas. `resize()` moves the right and bottom edges, keeping the top-left corner fixed. The frame bounds changes to the available area and requests a render. It forwards focused input to the body without choosing keys or interpreting cancellation.
+- In Pi fullscreen mode, left-drag any edge or corner to resize while keeping the opposite edge or corner fixed. On the top row, drag the title text to move and the horizontal border to resize. The first cell after the top-left corner is always part of the border, even for a long title. The existing `◢` grip also resizes both dimensions.
+- A drag captures the pointer sequence but does not request keyboard focus unless `focusOnDrag` is set. Body mouse events use coordinates relative to the frame’s interior. If the body handles a press, its drag and release can arrive outside the interior and have negative or out-of-range coordinates. Pi regular mode leaves mouse handling to the terminal, so interactive consumers need a keyboard path.
+
+BTW uses the frame in a modal composer and Plan Mode uses it for a passive read-only preview. Each owns its visibility, focus transitions, and data lifecycle. After building all three packages, run `node test/floating-frame-artifact-smoke.mjs` from the repository root to verify the installed export and both generated floating paths in an isolated test terminal.
+
+### Fullscreen terminal handoff
+
+The opt-in `createFullscreenHandoff<T extends TUI>(parent, { isCurrent?, canRestoreParent? })` resource shares only physical terminal entry and restoration. Its methods are `enter(syncChildFactory): Promise<T | undefined>`, `restore(): Promise<void>`, and `setOverlayHandle(handle): void`. The [retained contract matrix and handoff record](./fullscreen-handoff.md) defines lifecycle ordering, error propagation, ownership, two-consumer admission, release requirements, verification evidence, and external limits.
+
+This resource is separate from `runCustomInteraction()`: it does not replace that helper's component lifecycle or typed results. Input routing, paste, root cancellation, domain work, layouts, and non-TUI guards remain consumer-owned. Pi advises against a second renderer; this is an intentional opt-in deviation with one active renderer, not an official support guarantee. Starship and BTW prove the same physical contract through native adapter tests; their domain workflows remain separate.
 
 ## 🧩 Ownership boundary
 
@@ -1062,6 +1147,7 @@ Keep specialized UI local rather than adding package hooks that expose Pi TUI in
 The same npm package exposes test-only drivers from `@narumitw/pi-tui-kit/testing`; there is no second package to install.
 Keep production imports on the main entrypoint and import harnesses only from test code.
 The testing entrypoint drives Kit behavior through Pi's public custom-factory and RPC dialog boundaries.
+The TUI harness accepts inline `blocked` metadata without simulating terminal status; capture custom options in a wrapper when testing forwarding. Overlay and other custom options remain unsupported.
 It neither returns a raw component nor creates a general `ExtensionContext` mock.
 
 Compose `createTuiHarness()` with the consumer's own context fixture:
@@ -1149,18 +1235,24 @@ Consumer fixtures continue to own domain state, persistence, generation checks, 
 - `sanitizeTerminalDocument()` — normalizes and sanitizes untrusted multiline display text while retaining LF and tabs; `@narumitw/pi-tui-kit/terminal-document` also exports it.
 - `hardWrapTerminalDocument()` — sanitizes, expands tabs, and hard-wraps exact multiline display text by terminal cells; `@narumitw/pi-tui-kit/terminal-document` also exports it.
 - `sanitizeTerminalText()` — removes terminal and bidirectional controls from untrusted single-line display text without changing raw payloads; `@narumitw/pi-tui-kit/terminal-text` also exports it.
-- `EditorStatusWidget` — frames passive editor status rows with a muted top rule and terminal-width guard; `@narumitw/pi-tui-kit/editor-status-widget` exports it and its options.
+- `EditorStatusWidget` — frames editor status rows with a muted divider and terminal-width guard; an optional name enables whole-widget collapse/restore. `@narumitw/pi-tui-kit/editor-status-widget` exports it, its options, and `EditorStatusWidgetState`.
+- `createEditorStatusPublisher` — retains one owner-scoped TUI mount and publishes plain RPC snapshots; its focused subpath is `editor-status-publisher`.
+- `createEditorStatusView` — applies session-local manual modes and explicitly armed one-shot compaction; its focused subpath is `editor-status-view`.
+- `createEditorStatusCollection` — holds bounded whole-snapshot items with independent presentation controls; its focused subpath is `editor-status-collection`.
+- `createEditorStatusPublisher`, `createEditorStatusView`, and `createEditorStatusCollection` — optional [owner-local presentation helpers](./editor-status-presentation.md); each has a focused subpath with the corresponding `editor-status-*` name; publication uses only the shared display helpers and Pi TUI at runtime.
 - `HorizontalRule` — renders a full-width or inset horizontal divider with an optional sanitized and aligned label plus render-time style callbacks.
 - `renderBoundedFrame()` and `BoundedFrameOptions` — frame preformatted rows within explicit width and height budgets, with caller-owned content priorities and no input or lifecycle ownership.
 - `renderBoundedFrameLayout()`, `BoundedFrameLayout`, and `BoundedFrameContentRow` — provide the same frame with original content indexes for caller-owned coordinate mapping.
-- `canonicalizeConfiguredKey()` — validates and canonicalizes configured key syntax without predicting runtime input ownership.
+- `createFramedSettingsMouseRouter()`, `FramedSettingsMouseLayout`, and `FramedSettingsMouseRouter` — forward painted frame rows to a native settings list and recover stale presses without owning the screen.
+- `canonicalizeConfiguredKey()` — validates and canonicalizes configured key syntax without predicting runtime input ownership; `@narumitw/pi-tui-kit/key-syntax` also exports it.
 - `runCustomInteraction()` — owns cancellation, stale checks, exactly-once disposal, optional pending-work draining, and typed results for one custom TUI component.
 - `resolveMenuScreen()` — resolves and validates a dynamic screen for tests or adapters.
 - `createMenuNavigator()` — lower-level stack and selection state helper.
 - exported screen, item, action, transition, runtime option, `BrowseDetailDocument`, `DocumentCopyAction`, `DocumentCopyContext`, `MenuCloseReason`, and result types; the `/document-review` subpath also exports the copy types.
 - Focused interaction subpaths — `confirmation`, `custom-interaction`, `document-review`, `live-choice`, `multi-select`, `questionnaire`, `selectors`, and `task` export the matching runtime functions and types without requiring the package root.
 - `@narumitw/pi-tui-kit/testing` — test-only subpath for `createTuiHarness()`, `createRpcHarness()`, strict scripts, and their types; the production root does not re-export it.
-- `PI_EXTENSION_MENU_API_VERSION` — current API version (`22`).
+- `PI_EXTENSION_MENU_API_VERSION` — current API version (`23`).
+Version 23 adds consumer-owned inline blocked metadata to custom interactions and questionnaires; existing definitions and defaults remain valid.
 Version 22 adds opt-in in-place full-source document copy while version-21 definitions and completion results remain valid.
 Version 21 adds frame row metadata and configured-key canonicalization while version-20 definitions remain valid.
 Version 20 adds focused interaction subpaths plus standalone document-review and multi-select APIs while version-19 definitions remain valid.

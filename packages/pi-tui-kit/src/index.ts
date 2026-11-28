@@ -24,9 +24,46 @@ export {
   runDocumentReview,
 } from "./document-review.js";
 export {
+  createEditorStatusCollection,
+  type EditorStatusCollection,
+  type EditorStatusCollectionInput,
+  type EditorStatusCollectionItem,
+  type EditorStatusCollectionOptions,
+  type EditorStatusItemHandle,
+} from "./editor-status-collection.js";
+export {
+  createEditorStatusPublisher,
+  type EditorStatusPublisher,
+  type EditorStatusPublisherOptions,
+} from "./editor-status-publisher.js";
+export {
+  createEditorStatusView,
+  type EditorStatusMode,
+  type EditorStatusTrigger,
+  type EditorStatusView,
+  type EditorStatusViewOptions,
+} from "./editor-status-view.js";
+export {
   EditorStatusWidget,
   type EditorStatusWidgetOptions,
+  type EditorStatusWidgetState,
 } from "./editor-status-widget.js";
+export {
+  type FloatingBounds,
+  FloatingFrame,
+  type FloatingFrameOptions,
+  type FloatingViewport,
+} from "./floating-frame.js";
+export {
+  createFramedSettingsMouseRouter,
+  type FramedSettingsMouseLayout,
+  type FramedSettingsMouseRouter,
+} from "./framed-settings-mouse.js";
+export {
+  createFullscreenHandoff,
+  type FullscreenHandoff,
+  type FullscreenHandoffOptions,
+} from "./fullscreen-handoff.js";
 export {
   HorizontalRule,
   type HorizontalRuleLabelAlignment,
@@ -122,4 +159,4 @@ export type {
   SettingsScreen,
 } from "./types.js";
 
-export const PI_EXTENSION_MENU_API_VERSION = 22;
+export const PI_EXTENSION_MENU_API_VERSION = 23;

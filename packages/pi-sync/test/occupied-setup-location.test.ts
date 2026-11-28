@@ -147,7 +147,6 @@ for (const kind of kinds) {
         ];
         const choices = [
           "Settings",
-          "Storage & setups",
           "Manage sync setups",
           "Add sync setup",
           connection,
@@ -179,7 +178,7 @@ for (const kind of kinds) {
         assert.ok(warning, JSON.stringify(notifications));
         assert.match(warning.message, /home/u);
         const correction = titles.findIndex((t) => /already used by “/u.test(t));
-        const content = titles.findIndex((t) => /Choose (included content|an initial sync preset)/u.test(t));
+        const content = titles.findIndex((t) => /Choose synced content/u.test(t));
         assert.ok(correction >= 0 && correction < content, titles.join("\n"));
       });
     },
@@ -194,7 +193,6 @@ for (const kind of kinds) {
       const inputs = ["work", ...(kind === "Git" ? ["", ""] : kind === "WebDAV" ? [""] : [])];
       const choices = [
         "Settings",
-        "Storage & setups",
         "Manage sync setups",
         "Add sync setup",
         connection,

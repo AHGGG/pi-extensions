@@ -31,9 +31,9 @@ is changed: command work adopts command conventions, settings work follows the s
 package work adopts package conventions. A small unrelated change does not require a whole-package
 migration.
 
-Keep exceptions close to their owner. Explain a non-obvious deviation in the package README or an
-adjacent code comment rather than in a central exception table. Pull-request discussion may provide
-additional context, but it is not durable documentation.
+Keep exceptions close to their owner. Explain a non-obvious deviation in the package README or a
+linked decision record. The [source comment ratchet](source-comments.md) prevents new comments in
+package source. Pull-request discussion can provide context, but it is not durable documentation.
 
 ## Official Pi conventions
 
@@ -50,8 +50,9 @@ it is not an API reference.
   imported at runtime—`@earendil-works/pi-ai`, `@earendil-works/pi-agent-core`,
   `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`, and `typebox`—in `peerDependencies`
   with version `"*"`; do not rely on `devDependencies` being installed with a production package.
-  **Verification:** `Review` of imports and package metadata, plus an npm pack dry run for dependency
-  or publishing changes.
+  **Verification:** `Validator` via `npm run check:dependencies` for declared dev/peer range alignment
+  and installed dependency compatibility; `Review` of imports and package metadata, plus an npm pack
+  dry run for dependency or publishing changes.
 - **MUST:** Treat installed extension code as fully privileged and load only trusted sources.
   **Verification:** `Review` of installation documentation and any code-loading path.
 
@@ -149,6 +150,10 @@ These conventions preserve cache-eligible request prefixes but cannot guarantee 
   **Verification:** `Test` for rendering, input, user cancellation, and disposal behavior plus
   `Review` against Pi's TUI contract.
 
+Treat rows returned by Pi components as read-only, even when older typings allow mutation. Pi may
+reuse an unchanged frame. Forward rows unchanged when possible and compose into a new array when
+adding or rewriting rows, or when a boundary requires an owned mutable array.
+
 #### Shared terminal handoffs
 
 Use this section only when specialized UI temporarily transfers one terminal between a parent TUI and an extension-owned TUI.
@@ -220,8 +225,10 @@ Use the same frame for direct command routes and their main-menu actions.
   **Verification:** `Test` of version propagation, publish ordering, failure, and retry fixtures;
   `Review` of the release plan and consumer dependency floors.
 - **MUST:** Keep package contents aligned with the manifest's `files` list and include required
-  notices and licenses. **Verification:** `Smoke` with `npm pack --workspace <name> --dry-run --json`
-  for package or publishing changes.
+  notices and licenses. Every active extension must include its package-root `CHANGELOG.md` in `files`
+  for Pi's native update notices, with version headings maintained by Changesets.
+  **Verification:** `Test` through `test/package-changelogs.test.ts` via `npm test`, plus `Smoke` with
+  `npm pack --workspace <name> --dry-run --json` for package or publishing changes.
 
 Use lowercase `pi-*` package directories and `@narumitw/pi-*` npm names.
 Keep packages small and self-contained, add dependencies only for current runtime needs, and review source files over 1,000 lines for responsibility-based decomposition rather than mechanical splitting.
@@ -328,11 +335,15 @@ standalone dividers instead of repeating the drawing logic.
   **Verification:** `Test` of lifecycle cleanup and `Review` of key ownership.
 
 A repository-owned status key **SHOULD** use `<extension-id>` for one aggregated status or
-`<extension-id>:<stable-slot>` when independently owned statuses must coexist. Derive the lowercase
+`<extension-id>.<stable-slot>` when independently owned statuses must coexist. Derive the lowercase
 kebab-case extension id from the unscoped package basename by removing `pi-`; for example,
 `@narumitw/pi-sync` uses `sync`. Keep transient state, tool-call ids, and other changing values in the
-status text rather than the key. A stable slot identifies a long-lived channel such as
-`lsp:typescript`, not an activity such as `sync:pushing`.
+status text rather than the key. A stable slot identifies a long-lived channel such as a hypothetical
+`lsp.typescript`, not an activity such as `sync.pushing`.
+
+Current repository publishers use only bare aggregate keys; `pi-lsp` publishes only `lsp`, not
+per-language statuses. This convention does not create channels, rename existing keys, or authorize
+`:`/`.` alias conversion.
 
 This grammar is an author convention, not Pi enforcement: `ctx.ui.setStatus()` accepts any string,
 Pi exposes no package owner for a status, and two extensions using the same key overwrite each other

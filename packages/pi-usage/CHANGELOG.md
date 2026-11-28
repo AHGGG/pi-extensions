@@ -1,5 +1,91 @@
 # @narumitw/pi-usage
 
+## 0.70.2
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.70.1
+
+### Patch Changes
+
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
+## 0.70.0
+
+### Minor Changes
+
+- 852901d: Add Mistral usage reporting. See your plan, pay-as-you-go status, and monthly Vibe Code and API allowances in `/usage`. The statusline shows remaining allowances when available, or the plan name otherwise.
+
+## 0.69.4
+
+### Patch Changes
+
+- Updated dependencies [1cbb470]
+  - @narumitw/pi-tui-kit@0.71.0
+
+## 0.69.3
+
+### Patch Changes
+
+- Updated dependencies [cf7b63d]
+  - @narumitw/pi-tui-kit@0.70.0
+
+## 0.69.2
+
+### Patch Changes
+
+- 54f2700: Preserve fullscreen viewport capture through custom list wrappers so default and configured paging keys reach the focused list. Keep native transcript search, unrelated overlays, free-text modes, paste, and hard cancellation unchanged. Filter Kit key hints according to each screen's capture policy.
+  
+  Update Recall and File Context to the current Kit dependency range. The selected consumer releases require the fixed Kit patch through Changesets dependency-floor updates.
+- e484010: Include the existing package-root CHANGELOG.md in extension tarballs so Pi can show native update notices. Keep Changesets version headings and Pi's first-observation and collapseChangelog behavior unchanged.
+- Updated dependencies [54f2700]
+- Updated dependencies [6c76ef1]
+  - @narumitw/pi-tui-kit@0.69.0
+
+## 0.69.1
+
+### Patch Changes
+
+- df48d11: Report the configured provider account's quota for virtual Z.AI and Z.AI Coding CN selections. Validate official provider and resolved-auth origins without resolving virtual-model credentials or executing the router, while preserving physical-model checks.
+
+## 0.69.0
+
+### Minor Changes
+
+- cadce38: Add experimental, default-off Claude extra-usage reporting for matched Anthropic OAuth logins. Show monthly spend, limit, and remaining allowance in `/usage` and the active-provider statusline, with guarded authentication, cancellation, and immediate opt-out.
+
+## 0.68.4
+
+### Patch Changes
+
+- Updated dependencies [a21d39b]
+- Updated dependencies [f68aa54]
+- Updated dependencies [b062d21]
+  - @narumitw/pi-tui-kit@0.68.0
+
+## 0.68.3
+
+### Patch Changes
+
+- 5442c02: Notify current-session usage consumers when an account selection is committed so status lines can refresh without waiting for the next turn. Wait for each provider's pending account activation before resolving usage authentication, including OpenRouter, Kimi, and legacy Codex.
+
+## 0.68.2
+
+### Patch Changes
+
+- Updated dependencies [57eeae7]
+  - @narumitw/pi-tui-kit@0.67.0
+
+## 0.68.1
+
+### Patch Changes
+
+- 168248c: Reuse published TUI Kit frame metadata, masked input, configured-key syntax, and interaction ownership while retaining extension-owned settings and cancellation policy. Keep malformed Ticker key strings from suppressing valid reorder shortcuts, and drain Usage settings saves after cancellation.
+
 ## 0.68.0
 
 ### Minor Changes

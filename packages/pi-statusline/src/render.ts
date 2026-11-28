@@ -44,10 +44,16 @@ export function renderStatusline(
   config: StatuslineConfig,
   runtime: RuntimeState,
   trueColor = true,
+  readUsage = () => summarizeFooterUsage(ctx.sessionManager.getEntries()),
 ): string {
   if (width <= 0) return "";
 
-  const usageSummary = summarizeFooterUsage(ctx.sessionManager.getEntries());
+  const inlineStatuses = legacyInlineStatuses(footerData.getExtensionStatuses(), runtime);
+  const usageSummary = config.segments.some(
+    (segment) => segment === "tokens" || segment === "cache" || segment === "cost",
+  )
+    ? readUsage()
+    : undefined;
   const rows: Array<{ configuredSegments: number; segments: RenderSegment[] }> = [
     { configuredSegments: 0, segments: [] },
   ];
@@ -60,7 +66,7 @@ export function renderStatusline(
     const row = rows.at(-1);
     if (!row) continue;
     row.configuredSegments += 1;
-    const rendered = buildSegment(name, ctx, footerData, config, runtime, usageSummary);
+    const rendered = buildSegment(name, ctx, footerData, config, runtime, usageSummary, inlineStatuses);
     if (rendered && rendered.text.length > 0) row.segments.push(rendered);
   }
 
@@ -84,7 +90,7 @@ export function renderExtensionStatusline(
   trueColor = true,
 ): string[] {
   const statuses = footerData.getExtensionStatuses();
-  const prContext = prContextFromStatuses(statuses);
+  const prContext = prContextFromStatuses(legacyInlineStatuses(statuses, runtime));
   const rendersPrInline = prContext !== undefined && mainLine.includes(prContext);
   const status = formatExtensionStatuses(
     statuses,
@@ -97,13 +103,24 @@ export function renderExtensionStatusline(
   return wrapExtensionStatusline(status, width);
 }
 
+function legacyInlineStatuses(
+  statuses: ReadonlyMap<string, string>,
+  runtime: ExtensionStatusRuntime,
+): ReadonlyMap<string, string> {
+  const metadata = runtime.extensionStatusMetadata;
+  if (!metadata) return statuses;
+  metadata.reconcile(statuses);
+  return new Map([...statuses].filter(([key, value]) => !metadata.get(key, value)));
+}
+
 function buildSegment(
   name: SegmentName,
   ctx: ExtensionContext,
   footerData: ReadonlyFooterDataProvider,
   config: StatuslineConfig,
   runtime: RuntimeState,
-  usageSummary: FooterUsageSummary,
+  usageSummary: FooterUsageSummary | undefined,
+  inlineStatuses: ReadonlyMap<string, string>,
 ): RenderSegment | undefined {
   switch (name) {
     case "brand":
@@ -124,7 +141,7 @@ function buildSegment(
       return segment(name, runtime.thinkingLevel, config, thinkingColor(runtime.thinkingLevel), "header");
     case "branch": {
       const branch = footerData.getGitBranch();
-      const pr = branch ? prContextFromStatuses(footerData.getExtensionStatuses()) : undefined;
+      const pr = branch ? prContextFromStatuses(inlineStatuses) : undefined;
       return segment(name, formatGitBranchValue(branch, runtime.gitStatus, pr), config, "accent", "git");
     }
     case "cwd":
@@ -152,6 +169,7 @@ function buildSegment(
       );
     }
     case "tokens": {
+      if (!usageSummary) return undefined;
       const value =
         usageSummary.input === 0 && usageSummary.output === 0
           ? "tok 0"
@@ -159,6 +177,7 @@ function buildSegment(
       return segment(name, value, config, "accent", "runtime");
     }
     case "cache": {
+      if (!usageSummary) return undefined;
       if (usageSummary.cacheRead === 0 && usageSummary.cacheWrite === 0) return undefined;
       const values: string[] = [];
       if (usageSummary.cacheRead > 0) values.push(`R${formatCount(usageSummary.cacheRead)}`);
@@ -169,6 +188,7 @@ function buildSegment(
       return segment(name, values.join(" "), config, "accent", "runtime");
     }
     case "cost": {
+      if (!usageSummary) return undefined;
       const subscription = isSubscriptionBacked(ctx) ? " (sub)" : "";
       return segment(
         name,

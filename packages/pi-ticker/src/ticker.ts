@@ -4,17 +4,18 @@ import {
   type ExtensionCommandContext,
   type ExtensionContext,
   getAgentDir,
-  type Theme,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import { EditorStatusWidget, type EditorStatusWidgetState } from "@narumitw/pi-tui-kit/editor-status-widget";
 import { sanitizeTerminalText } from "@narumitw/pi-tui-kit/terminal-text";
 import { fetchQuotes, QuoteRequestTimeoutError } from "./quotes.js";
 import {
   formatTickerPlain,
   mergeQuoteResults,
-  renderTickerWidget,
+  renderTickerBody,
   type TickerItem,
   type TickerView,
+  tickerSummary,
 } from "./render.js";
 import { createSettingsWriter, loadSettings, normalizeSymbols, parseSymbols } from "./settings.js";
 
@@ -45,6 +46,7 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
   const activeMenus = new Set<Promise<void>>();
   let symbols: string[] = [];
   let widgetEnabled = true;
+  let widgetState: EditorStatusWidgetState = { collapsed: false };
   let view: TickerView = createInitialView(symbols);
   const settingsWriter = (dependencies.createSettingsWriter ?? createSettingsWriter)();
   const readSettings = dependencies.loadSettings ?? loadSettings;
@@ -60,12 +62,17 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
     }
     const snapshot = cloneView(view);
     if (ctx.mode === "tui") {
+      const state = widgetState;
       ctx.ui.setWidget(
         WIDGET_KEY,
-        (_tui: unknown, theme: Theme) => ({
-          render: (width: number) => renderTickerWidget(snapshot, theme, width),
-          invalidate: () => {},
-        }),
+        (_tui, theme) =>
+          new EditorStatusWidget({
+            theme,
+            name: "Ticker",
+            summary: tickerSummary(snapshot),
+            state,
+            renderBody: (width) => renderTickerBody(snapshot, theme, width),
+          }),
         { placement: "aboveEditor" },
       );
       return;
@@ -95,6 +102,7 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
     const timeout = setTimeout(() => {
       controller.abort(new QuoteRequestTimeoutError());
     }, REQUEST_TIMEOUT_MS);
+    timeout.unref();
     try {
       const results = await fetchQuotes(symbols, controller.signal);
       if (!ownsSession(ctx, expectedGeneration) || expectedCycle !== cycleVersion) return;
@@ -136,6 +144,7 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
     void runCycle(ctx, expectedGeneration, expectedCycle).finally(() => {
       if (!ownsSession(ctx, expectedGeneration) || expectedCycle !== cycleVersion) return;
       pollTimer = setTimeout(() => startCycle(ctx, expectedGeneration), POLL_INTERVAL_MS);
+      pollTimer.unref();
     });
   };
 
@@ -166,6 +175,7 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
           await settingsWriter.saveWidgetEnabled(settingsPath(), nextWidgetEnabled);
           if (signal.aborted || !ownsSession(ctx, expectedGeneration)) return;
           widgetEnabled = nextWidgetEnabled;
+          if (widgetEnabled) widgetState.collapsed = false;
           if (!widgetEnabled) stopPolling();
           publish(ctx);
           if (widgetEnabled) startCycle(ctx, expectedGeneration);
@@ -176,6 +186,7 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
             notify(ctx, "Ticker widget is disabled. Enable it before refreshing.", "warning");
             return;
           }
+          widgetState.collapsed = false;
           startCycle(ctx, expectedGeneration);
         },
       });
@@ -196,6 +207,7 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
     const expectedGeneration = ++generation;
     symbols = [];
     widgetEnabled = true;
+    widgetState = { collapsed: false };
     view = createInitialView(symbols);
     publish(ctx);
 
@@ -216,6 +228,7 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
     sessionController?.abort();
     stopPolling();
     clearWidget(ctx);
+    widgetState = { collapsed: false };
     activeSession = undefined;
     sessionController = undefined;
     generation += 1;
@@ -251,7 +264,10 @@ export default function stockTicker(pi: ExtensionAPI, dependencies: Partial<Stoc
           notify(ctx, "Ticker widget is disabled. Enable it with /ticker before refreshing.", "warning");
           return;
         }
-        if (ownsSession(ctx)) startCycle(ctx);
+        if (ownsSession(ctx)) {
+          widgetState.collapsed = false;
+          startCycle(ctx);
+        }
         notify(ctx, "Refreshing stock quotes.");
         return;
       }

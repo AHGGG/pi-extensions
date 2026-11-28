@@ -3,21 +3,24 @@ import { loadConfigForCheck, syncCheckConfigFingerprint } from "../settings/conf
 import { isMissingConfigError } from "../settings/config-errors.js";
 import type { AnySyncConfig } from "../settings/settings-types.js";
 import { snapshotOptionsForContext } from "../snapshot/session-paths.js";
-import { withLock } from "../state/lock.js";
 import { withStateDirectoryAccess } from "../state/state-directory.js";
 import { readStateForConfig, syncStateFingerprint } from "../state/sync-state-store.js";
 import type { SyncAttentionController } from "../ui/sync-attention.js";
 import { setSyncStatus } from "../ui/sync-status.js";
 import { safeTerminalText } from "../ui/terminal-text.js";
 import { startupTransferEnabled } from "./agent-policy.js";
-import { withAgentSyncLock } from "./agent-sync.js";
 import { combineSignals, throwIfAborted } from "./signals.js";
-import { createStartupTimings } from "./startup-timings.js";
+import { createStartupTimings, type StartupTimingPublisher } from "./startup-timings.js";
 import { errorMessage } from "./sync-errors.js";
 import type { SyncLoaders } from "./sync-loaders.js";
 
 /** One owned task per extension session, never keyed by the shared headless UI. */
-export function createStartupCheck(loaders: SyncLoaders, attention: SyncAttentionController, timeoutMs = 30_000) {
+export function createStartupCheck(
+  loaders: SyncLoaders,
+  attention: SyncAttentionController,
+  timeoutMs = 30_000,
+  publish?: StartupTimingPublisher,
+) {
   let active:
     | {
         controller: AbortController;
@@ -27,7 +30,9 @@ export function createStartupCheck(loaders: SyncLoaders, attention: SyncAttentio
       }
     | undefined;
 
-  let pending: { ctx: ExtensionContext; signal: AbortSignal; config: AnySyncConfig } | undefined;
+  let pending:
+    | { ctx: ExtensionContext; signal: AbortSignal; config: AnySyncConfig; logTimings?: (report: string) => void }
+    | undefined;
 
   const controllerApi = {
     async interrupt(ctx: ExtensionContext) {
@@ -40,16 +45,21 @@ export function createStartupCheck(loaders: SyncLoaders, attention: SyncAttentio
       const queued = pending;
       if (!queued || queued.ctx.sessionManager !== ctx.sessionManager || queued.signal.aborted || !ctx.isIdle()) return;
       pending = undefined;
-      controllerApi.start(ctx, queued.signal, queued.config);
+      controllerApi.start(ctx, queued.signal, queued.config, queued.logTimings);
     },
-    start(ctx: ExtensionContext, sessionSignal: AbortSignal, initialConfig?: AnySyncConfig) {
+    start(
+      ctx: ExtensionContext,
+      sessionSignal: AbortSignal,
+      initialConfig?: AnySyncConfig,
+      logTimings?: (report: string) => void,
+    ) {
       if (!ctx.hasUI || sessionSignal.aborted) return;
       if (initialConfig && startupTransferEnabled(initialConfig) && !ctx.isIdle()) {
-        pending = { ctx, signal: sessionSignal, config: initialConfig };
+        pending = { ctx, signal: sessionSignal, config: initialConfig, logTimings };
         return;
       }
       if (active) throw new Error("Previous startup check has not been drained.");
-      const timings = createStartupTimings();
+      const timings = createStartupTimings(publish);
       const controller = new AbortController();
       const signal = combineSignals(sessionSignal, controller.signal);
       const task = {
@@ -64,6 +74,7 @@ export function createStartupCheck(loaders: SyncLoaders, attention: SyncAttentio
         () => controller.abort(new DOMException("Startup check timed out", "TimeoutError")),
         timeoutMs,
       );
+      timer.unref();
       let config: AnySyncConfig | undefined;
       let checking = false;
       let stopped = false;
@@ -72,32 +83,25 @@ export function createStartupCheck(loaders: SyncLoaders, attention: SyncAttentio
         .then(async () => {
           try {
             throwIfAborted(signal);
-            config = initialConfig ?? (await loadConfigForCheck());
+            config = initialConfig ?? (await loadConfigForCheck(undefined, signal));
             task.transfer = startupTransferEnabled(config);
             throwIfAborted(signal);
             if (!config.automatic && !startupTransferEnabled(config)) return;
             const captured = config;
             const identity = syncCheckConfigFingerprint(captured);
             checking = true;
-            setSyncStatus(ctx, "sync ...");
+            setSyncStatus(ctx, "sync ...", { activity: "checking" });
             const { inspectSync } = await timings.measure("inspection import", () => loaders.inspection());
             throwIfAborted(signal);
-            const currentConfig = await loadConfigForCheck();
+            const currentConfig = await loadConfigForCheck(undefined, signal);
             throwIfAborted(signal);
             if (syncCheckConfigFingerprint(currentConfig) !== identity) return;
-            // Lock order: state migration guard → sync operation → backend cache.
-            // Read heads may write only private cache data. Never call doctor/syncBoth.
+            // The daemon owns the operation and cache guards.
             const inspection = await timings.measure("inspection and guards", () =>
-              withStateDirectoryAccess(() => {
-                throwIfAborted(signal);
-                return withLock("startup-check", () => {
-                  throwIfAborted(signal);
-                  return inspectSync(captured, snapshotOptionsForContext(ctx, captured), signal, undefined, timings);
-                });
-              }),
+              inspectSync(captured, snapshotOptionsForContext(ctx, captured), signal, undefined, timings),
             );
             throwIfAborted(signal);
-            const latest = await loadConfigForCheck();
+            const latest = await loadConfigForCheck(undefined, signal);
             throwIfAborted(signal);
             if (syncCheckConfigFingerprint(latest) !== identity) return;
             const state = await withStateDirectoryAccess(() => readStateForConfig(latest));
@@ -118,30 +122,27 @@ export function createStartupCheck(loaders: SyncLoaders, attention: SyncAttentio
             ) {
               const operations = await timings.measure("operations import", () => loaders.operations());
               throwIfAborted(signal);
-              if (!isCurrent()) return;
+              const transferConfig = await loadConfigForCheck(undefined, signal);
+              throwIfAborted(signal);
+              if (!isCurrent() || syncCheckConfigFingerprint(transferConfig) !== identity) return;
               if (!ctx.isIdle()) {
-                pending = { ctx, signal: sessionSignal, config: captured };
+                pending = { ctx, signal: sessionSignal, config: captured, logTimings };
                 return;
               }
               await timings.measure("automatic transfer", () =>
-                withStateDirectoryAccess(() =>
-                  withAgentSyncLock(
-                    ctx,
-                    {
-                      args: [],
-                      yes: true,
-                      force: false,
-                      stale: false,
-                      silent: true,
-                      reload: false,
-                      auto: true,
-                      signal,
-                      startupTimings: timings,
-                      onCommit: () => attention.clearObservation(),
-                    },
-                    (options) => operations.syncBoth(ctx, options),
-                  ),
-                ),
+                operations.syncBoth(ctx, {
+                  args: [],
+                  yes: true,
+                  force: false,
+                  stale: false,
+                  silent: true,
+                  reload: false,
+                  auto: true,
+                  automaticFingerprint: identity,
+                  signal,
+                  startupTimings: timings,
+                  onCommit: () => attention.clearObservation(),
+                }),
               );
               throwIfAborted(signal);
               if (!isCurrent()) return;
@@ -169,7 +170,7 @@ export function createStartupCheck(loaders: SyncLoaders, attention: SyncAttentio
             ctx.ui.notify(
               config && startupTransferEnabled(config)
                 ? `pi-sync automatic transfer stopped: ${safeTerminalText(errorMessage(error))}. Run /sync to review or reconcile retained recovery evidence. No resources were reloaded.`
-                : `pi-sync startup check skipped: ${safeTerminalText(errorMessage(error))}. Run /sync status to retry. No startup transfer was performed.`,
+                : `pi-sync startup check skipped: ${safeTerminalText(errorMessage(error))}. Use View differences in /sync, or ask Pi to recheck in Debug mode. No startup transfer was performed.`,
               "warning",
             );
           } finally {
@@ -197,6 +198,7 @@ export function createStartupCheck(loaders: SyncLoaders, attention: SyncAttentio
                 sessionSignal,
                 "background startup",
                 signal.aborted || stopped ? "stopped" : "completed",
+                logTimings,
               );
             }
             if (active === task) active = undefined;

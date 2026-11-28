@@ -121,6 +121,7 @@ export default function toolExtension(pi: ExtensionAPI, options: ToolExtensionOp
         import("./tool-catalog.js"),
       ]);
       if (!commandIsCurrent()) return;
+      activeToolStatus.expand(ctx);
       const catalog = createToolCatalog(
         pi.getAllTools(),
         pi.getActiveTools(),

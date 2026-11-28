@@ -1,5 +1,60 @@
 # @narumitw/pi-accounts
 
+## 0.54.6
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.54.5
+
+### Patch Changes
+
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
+## 0.54.4
+
+### Patch Changes
+
+- Updated dependencies [1cbb470]
+  - @narumitw/pi-tui-kit@0.71.0
+
+## 0.54.3
+
+### Patch Changes
+
+- Updated dependencies [cf7b63d]
+  - @narumitw/pi-tui-kit@0.70.0
+
+## 0.54.2
+
+### Patch Changes
+
+- 9629149: Clear Pi session resources when a built-in provider's applied account identity changes, including Anthropic message threads and opt-in compatible gateways. Defer cleanup to an idle or pre-request boundary, cancel active work when authentication changes too late for that boundary, and preserve continuation state for unchanged authentication.
+
+## 0.54.1
+
+### Patch Changes
+
+- e484010: Include the existing package-root CHANGELOG.md in extension tarballs so Pi can show native update notices. Keep Changesets version headings and Pi's first-observation and collapseChangelog behavior unchanged.
+- Updated dependencies [54f2700]
+- Updated dependencies [6c76ef1]
+  - @narumitw/pi-tui-kit@0.69.0
+
+## 0.54.0
+
+### Minor Changes
+
+- 5442c02: Notify current-session usage consumers when an account selection is committed so status lines can refresh without waiting for the next turn. Wait for each provider's pending account activation before resolving usage authentication, including OpenRouter, Kimi, and legacy Codex.
+
+## 0.53.3
+
+### Patch Changes
+
+- 14c86c5: Hide providers without saved accounts from the default account menu.
+
 ## 0.53.2
 
 ### Patch Changes

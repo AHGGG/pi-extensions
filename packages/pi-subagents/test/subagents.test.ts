@@ -16,7 +16,7 @@ import { MAX_MODEL_TEXT_BYTES, MAX_MODEL_TEXT_LINES } from "../src/model-output.
 import { MAX_SKILL_SCAN_DEPTH } from "../src/resource-attachments.js";
 import { SubagentSettingsStore } from "../src/settings.js";
 import subagents, { type SubagentsDependencies } from "../src/subagents.js";
-import type { ChildRequest, ChildResult } from "../src/types.js";
+import { type ChildRequest, type ChildResult, SUBAGENT_THINKING_LEVELS } from "../src/types.js";
 import { SUBAGENT_WIDGET_KEY } from "../src/widget.js";
 
 interface RegisteredTool {
@@ -78,7 +78,10 @@ test("registers five fixed main-agent tools with stable schemas and explicit lim
   );
   assert.deepEqual(Object.keys(tools[0]?.parameters.properties ?? {}), [
     "task",
+    "provider",
+    "model",
     "tools",
+    "mcpServers",
     "skills",
     "extensions",
     "thinkingLevel",
@@ -87,6 +90,9 @@ test("registers five fixed main-agent tools with stable schemas and explicit lim
   assert.equal(Check(tools[0]?.parameters, { task: "No new arguments" }), true);
   assert.equal(tools[0]?.parameters.properties?.task?.maxLength, 50 * 1024);
   assert.equal(tools[0]?.parameters.properties?.tools?.maxItems, 64);
+  assert.equal(tools[0]?.parameters.properties?.mcpServers?.maxItems, 32);
+  assert.equal(Check(tools[0]?.parameters, { task: "Read docs", mcpServers: ["docs-api"] }), true);
+  assert.equal(Check(tools[0]?.parameters, { task: "Read docs", mcpServers: ["docs-*"] }), false);
   assert.equal(tools[0]?.parameters.properties?.skills?.maxItems, 16);
   assert.equal(tools[0]?.parameters.properties?.extensions?.maxItems, 16);
   const extensionItem = (
@@ -96,17 +102,12 @@ test("registers five fixed main-agent tools with stable schemas and explicit lim
   )?.items;
   assert.equal(extensionItem?.properties?.path?.maxLength, 4_096);
   assert.equal(extensionItem?.properties?.tools?.maxItems, 64);
-  assert.deepEqual((tools[0]?.parameters.properties?.tools as { items?: { enum?: string[] } })?.items?.enum, [
-    "read",
-    "bash",
-    "powershell",
-    "edit",
-    "write",
-    "grep",
-    "find",
-    "ls",
-    "codemode",
-  ]);
+  const toolItem = (tools[0]?.parameters.properties?.tools as { items?: Record<string, unknown> })?.items;
+  assert.equal(toolItem?.type, "string");
+  assert.equal(toolItem?.maxLength, 128);
+  assert.equal(toolItem?.enum, undefined);
+  assert.equal(Check(tools[0]?.parameters, { task: "No work tools", tools: [] }), true);
+  assert.equal(Check(tools[0]?.parameters, { task: "A new work tool", tools: ["future_tool"] }), true);
   assert.deepEqual(tools[0]?.parameters.properties?.thinkingLevel?.enum, [
     "off",
     "minimal",
@@ -147,7 +148,7 @@ test("registers five fixed main-agent tools with stable schemas and explicit lim
       assert.equal(Check(candidate?.parameters, preparedMalformed), false);
     }
   }
-  assert.match(tools[0]?.description ?? "", /task defines.*skills or extensions define/is);
+  assert.match(tools[0]?.description ?? "", /task defines.*explicitly named MCP servers.*trusted local attachments/is);
   for (const candidate of tools) {
     assert.doesNotMatch(
       JSON.stringify({
@@ -208,14 +209,19 @@ test.each(["pi-subagents-completion", "pi-subagents-message"])(
       bg: (_role: string, text: string) => text,
       bold: (text: string) => text,
     } as Theme;
-    const collapsed = renderer(message, { expanded: false, outputPad: 1 }, theme) as Component;
+    const keyText = vi.fn((_action: string) => "ctrl+shift+o");
+    const keyHint = vi.fn(() => "unused keyHint");
+    const keyHints = { keyText, keyHint };
+    const collapsed = renderer(message, { expanded: false, outputPad: 1, ...keyHints }, theme) as Component;
     const collapsedLines = collapsed.render(80);
     const collapsedText = collapsedLines.join("\n");
-    assert.match(collapsedText, /to expand/i);
+    assert.match(collapsedText, /ctrl\+shift\+o to expand/i);
+    assert.deepEqual(keyText.mock.calls, [["app.tools.expand"]]);
+    assert.equal(keyHint.mock.calls.length, 0);
     assert.doesNotMatch(collapsedText, /full child result|raw details must not render/i);
     assert.ok(collapsedLines.every((line) => visibleWidth(line) <= 80));
 
-    const expanded = renderer(message, { expanded: true, outputPad: 1 }, theme) as Component;
+    const expanded = renderer(message, { expanded: true, outputPad: 1, ...keyHints }, theme) as Component;
     const expandedLines = expanded.render(80);
     const expandedText = expandedLines.join("\n");
     assert.match(expandedText, /full child result/i);
@@ -229,7 +235,7 @@ test.each(["pi-subagents-completion", "pi-subagents-message"])(
       [3, 4],
     ] as const) {
       for (const expandedState of [false, true]) {
-        const narrow = renderer(message, { expanded: expandedState, outputPad }, theme) as Component;
+        const narrow = renderer(message, { expanded: expandedState, outputPad, ...keyHints }, theme) as Component;
         const narrowLines = narrow.render(width);
         assert.ok(narrowLines.length > 0);
         assert.ok(narrowLines.every((line) => visibleWidth(line) <= width));
@@ -241,7 +247,7 @@ test.each(["pi-subagents-completion", "pi-subagents-message"])(
   },
 );
 
-test("spawns jobs with default and explicit tools and thinking levels", async () => {
+test("spawns jobs with omitted and explicit tools and thinking levels", async () => {
   const requests: ChildRequest[] = [];
   let release!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -269,7 +275,8 @@ test("spawns jobs with default and explicit tools and thinking levels", async ()
     "explicit",
     {
       task: "Implement one thing",
-      tools: ["read", "edit", "read", "write", "codemode", "codemode"],
+      tools: ["read", "edit", "read", "write", "codemode", "codemode", "future_tool"],
+      mcpServers: ["docs-api", "notes", "docs-api"],
       skills: ["packages/pi-subagents/skills/using-pi-subagents"],
       extensions: [
         {
@@ -287,23 +294,25 @@ test("spawns jobs with default and explicit tools and thinking levels", async ()
   assert.equal(explicit.details.state, "queued");
   await Promise.resolve();
   assert.deepEqual(
-    requests.map(({ tools, skills, extensions, model, thinkingLevel }) => ({
+    requests.map(({ tools, skills, extensions, provider, model, thinkingLevel }) => ({
       tools,
       skills,
       extensions,
+      provider,
       model,
       thinkingLevel,
     })),
     [
       {
-        tools: ["read", "grep", "find", "ls"],
+        tools: [],
         skills: [],
         extensions: [],
-        model: "test-provider/test-model",
+        provider: "test-provider",
+        model: "test-model",
         thinkingLevel: "high",
       },
       {
-        tools: ["read", "edit", "write", "codemode"],
+        tools: ["read", "edit", "write", "codemode", "future_tool"],
         skills: [path.resolve("packages/pi-subagents/skills/using-pi-subagents")],
         extensions: [
           {
@@ -311,11 +320,14 @@ test("spawns jobs with default and explicit tools and thinking levels", async ()
             tools: ["custom_review"],
           },
         ],
-        model: "test-provider/test-model",
+        provider: "test-provider",
+        model: "test-model",
         thinkingLevel: "low",
       },
     ],
   );
+  assert.equal(requests[0]?.mcpServers, undefined);
+  assert.deepEqual(requests[1]?.mcpServers, ["docs-api", "notes"]);
   assert.deepEqual(requests[1]?.toolSources, {
     custom_review: [toolSourceId(path.resolve("packages/pi-subagents/src/index.ts"))],
   });
@@ -350,7 +362,7 @@ test("spawns jobs with default and explicit tools and thinking levels", async ()
   );
 });
 
-test("shows spawn-time thinking, tasks, timing, timeout, and selected tools above the editor", async () => {
+test("shows task-first defaults and keeps spawn-time thinking comparisons stable", async () => {
   let refreshWidget: (() => void) | undefined;
   const fakeTimer = { unref() {} } as NodeJS.Timeout;
   vi.spyOn(globalThis, "setInterval").mockImplementation((callback, delay) => {
@@ -384,23 +396,15 @@ test("shows spawn-time thinking, tasks, timing, timeout, and selected tools abov
 
   const factory = context.widgets.get(SUBAGENT_WIDGET_KEY) as ((_tui: unknown, theme: Theme) => Component) | undefined;
   assert.equal(typeof factory, "function");
-  const lines = factory?.({}, identityTheme()).render(120) ?? [];
-  assert.equal(lines[0], "─".repeat(120));
-  assert.equal(lines[1], "Subagents · 2 active");
-  assert.match(
-    lines[2] ?? "",
-    new RegExp(
-      `^▶ ${String(first.details.jobId)} · First · running · thinking: off · 1m 5s / 2m · tools: read, edit, custom_review$`,
-      "u",
-    ),
-  );
-  assert.match(
-    lines[3] ?? "",
-    new RegExp(
-      `^▶ ${String(second.details.jobId)} · Second · running · thinking: high · 0s / no timeout · tools: read, grep, find, ls$`,
-      "u",
-    ),
-  );
+  const component = factory?.({ terminal: { rows: 36 }, requestRender() {} }, identityTheme());
+  const lines = component?.render(120) ?? [];
+  assert.match(lines[0] ?? "", /^─ ▾ Subagents · 2 running · 0 queued ─+$/u);
+  assert.equal(visibleWidth(lines[0] ?? ""), 120);
+  assert.equal(first.details.state, "queued");
+  assert.equal(second.details.state, "queued");
+  assert.equal(lines[1], "▶ First · thinking: off · 1m 5s / 2m");
+  assert.equal(lines[2], "▶ Second · 0s");
+  assert.doesNotMatch(lines.slice(1).join("\n"), /job_|tools:|running|no timeout/u);
   (context.ctx as ExtensionContext).thinkingLevel = "low";
   mock.rawPi.setThinkingLevel("max");
   now = 66_000;
@@ -409,11 +413,12 @@ test("shows spawn-time thinking, tasks, timing, timeout, and selected tools abov
   const refreshedFactory = context.widgets.get(SUBAGENT_WIDGET_KEY) as
     | ((_tui: unknown, theme: Theme) => Component)
     | undefined;
-  const refreshedLines = refreshedFactory?.({}, identityTheme()).render(120) ?? [];
-  assert.match(refreshedLines[2] ?? "", /running · thinking: off · 1m 6s \/ 2m/u);
-  assert.match(refreshedLines[3] ?? "", /running · thinking: high · 1s \/ no timeout/u);
+  assert.equal(refreshedFactory, factory, "elapsed updates retain the visible mount");
+  const refreshedLines = component?.render(120) ?? [];
+  assert.equal(refreshedLines[1], "▶ First · thinking: off · 1m 6s / 2m");
+  assert.equal(refreshedLines[2], "▶ Second · 1s");
   assert.doesNotMatch(refreshedLines.join("\n"), /thinking: low|thinking: max/u);
-  for (const line of refreshedFactory?.({}, identityTheme()).render(24) ?? []) {
+  for (const line of component?.render(24) ?? []) {
     assert.ok(visibleWidth(line) <= 24);
   }
 
@@ -431,7 +436,7 @@ test.each(["rpc", "json", "print"])("does not install the component widget in %s
   assert.equal(context.widgets.has(SUBAGENT_WIDGET_KEY), false);
 });
 
-test("displays the Pi fallback thinking level at spawn without tracking later parent changes", async () => {
+test("hides the inherited Pi fallback thinking level without tracking later parent changes", async () => {
   const requests: ChildRequest[] = [];
   const { mock, context } = await setup(
     {
@@ -454,9 +459,10 @@ test("displays the Pi fallback thinking level at spawn without tracking later pa
   const next = await spawnJob(mock, context, "New parent level");
   const factory = context.widgets.get(SUBAGENT_WIDGET_KEY) as ((_tui: unknown, theme: Theme) => Component) | undefined;
   assert.ok(factory);
-  const lines = factory({}, identityTheme()).render(200);
-  assert.match(lines[2] ?? "", /Reason carefully · running · thinking: xhigh/u);
-  assert.match(lines[3] ?? "", /New parent level · running · thinking: max/u);
+  const lines = factory({ terminal: { rows: 36 }, requestRender() {} }, identityTheme()).render(200);
+  assert.match(lines[1] ?? "", /^▶ Reason carefully · \d+s$/u);
+  assert.match(lines[2] ?? "", /^▶ New parent level · \d+s$/u);
+  assert.doesNotMatch(lines.join("\n"), /thinking:/u);
   assert.deepEqual(
     requests.map(({ thinkingLevel }) => thinkingLevel),
     ["xhigh", "max"],
@@ -464,6 +470,57 @@ test("displays the Pi fallback thinking level at spawn without tracking later pa
   assert.deepEqual(requests[0]?.tools, []);
   await cancelJob(mock, context, String(spawned.details.jobId));
   await cancelJob(mock, context, String(next.details.jobId));
+});
+
+test.each(SUBAGENT_THINKING_LEVELS)("hides inherited and explicit default thinking %s only", async (level) => {
+  const requests: ChildRequest[] = [];
+  const { mock, context } = await setup(
+    {
+      now: () => 0,
+      runChild: (request) => {
+        requests.push(request);
+        return waitForCancellation(request);
+      },
+    },
+    { thinkingLevel: "medium" },
+    { mode: "tui", thinkingLevel: level },
+  );
+  const different = level === "off" ? "max" : "off";
+  const results = [];
+  for (const params of [
+    { task: "Inherited" },
+    { task: "Explicit default", thinkingLevel: level },
+    { task: "Different level", thinkingLevel: different },
+  ]) {
+    results.push(await tool(mock, "subagent_spawn").execute("spawn", params, undefined, undefined, context.ctx));
+  }
+  const factory = context.widgets.get(SUBAGENT_WIDGET_KEY) as (_tui: unknown, theme: Theme) => Component;
+  const component = factory({ terminal: { rows: 36 }, requestRender() {} }, identityTheme());
+  const before = component.render(200);
+  assert.deepEqual(before.slice(1), [
+    "▶ Inherited · 0s",
+    "▶ Explicit default · 0s",
+    `▶ Different level · thinking: ${different} · 0s`,
+  ]);
+
+  (context.ctx as ExtensionContext).thinkingLevel = different;
+  mock.rawPi.setThinkingLevel(different);
+  await spawnJob(mock, context, "New default");
+  const after = component.render(200);
+  assert.deepEqual(after.slice(1, 4), before.slice(1));
+  assert.equal(after[4], "▶ New default · 0s");
+  assert.deepEqual(
+    requests.map((request) => request.thinkingLevel),
+    [level, level, different, different],
+  );
+  for (const request of requests) assert.equal(Object.hasOwn(request, "defaultThinkingLevel"), false);
+  assert.doesNotMatch(
+    JSON.stringify([
+      results,
+      await tool(mock, "subagent_inspect").execute("inspect", {}, undefined, undefined, context.ctx),
+    ]),
+    /defaultThinkingLevel|thinkingLevel/u,
+  );
 });
 
 test("rejects invalid spawn arguments and nesting before child launch", async () => {
@@ -480,8 +537,9 @@ test("rejects invalid spawn arguments and nesting before child launch", async ()
     { task: "bad item", tools: [1] },
     { task: "too many", tools: Array.from({ length: 65 }, (_, index) => `tool_${index}`) },
     { task: "bad name", tools: ["read,bash"] },
-    { task: "typo", tools: ["baash"] },
-    { task: "extension tool", tools: ["subagent_spawn"] },
+    ...["", " ", "read*", "read?", "+read", "-read", "read\n", "x".repeat(129), "subagent_send", "subagent_wait"].map(
+      (name) => ({ task: "bad work tool", tools: [name] }),
+    ),
     { task: "bad thinking", thinkingLevel: "turbo" },
     { task: "bad timeout", timeout: 0 },
     { task: "remote skill", skills: ["https://example.com/skill"] },
@@ -866,7 +924,7 @@ test("rejects invalid spawn arguments and nesting before child launch", async ()
   assert.equal(launches, 0);
 });
 
-test("rejects an oversized Windows child command line before queueing", async () => {
+test("bounds the private model selection before queueing on Windows", async () => {
   let launches = 0;
   const { mock, context } = await setup(
     {
@@ -881,8 +939,8 @@ test("rejects an oversized Windows child command line before queueing", async ()
   );
 
   await assert.rejects(
-    () => spawnJob(mock, context, "oversized Windows child command"),
-    /command line exceeds the Windows process limit/i,
+    () => spawnJob(mock, context, "oversized private model selection"),
+    /child bootstrap size limit/i,
   );
   assert.equal(launches, 0);
 });
@@ -916,7 +974,8 @@ test("allows an attached extension to recreate a parent-registered provider", as
     context.ctx,
   );
   await waitFor(mock, context, String(spawned.details.jobId));
-  assert.equal(request.model, "test-provider/test-model");
+  assert.equal(request.provider, "test-provider");
+  assert.equal(request.model, "test-model");
   assert.equal(request.extensions.length, 1);
 });
 
@@ -1672,9 +1731,15 @@ async function setup(
   contextOverrides: Record<string, unknown> = {},
 ) {
   const mock = createMockPi(mockOptions);
+  const registeredModel = (contextOverrides.model ?? { provider: "test-provider", id: "test-model" }) as {
+    provider: string;
+    id: string;
+  };
   const context = createMockContext({
-    model: { provider: "test-provider", id: "test-model" },
+    model: registeredModel,
     modelRegistry: {
+      find: (provider: string, id: string) =>
+        provider === registeredModel.provider && id === registeredModel.id ? registeredModel : undefined,
       getProviderAuthStatus: () => ({ configured: true, source: "environment" as const }),
       getRegisteredProviderIds: () => [],
     },

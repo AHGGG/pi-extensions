@@ -1,39 +1,39 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
-import { assertChildBootstrapCapacity } from "./broker-credentials.js";
+import { assertChildBootstrapCapacity, MAX_BOOTSTRAP_BYTES } from "./broker-credentials.js";
 import { CHILD_COMMUNICATION_TOOL_NAMES } from "./child-communication-tools.js";
+import { MAX_MCP_SERVER_NAME_LENGTH, MAX_MCP_SERVERS, resolveMcpServers } from "./mcp-selection.js";
 import {
   type BrokerInboundMessage,
   MAX_IDENTIFIER_LENGTH,
   MAX_MESSAGE_BYTES,
   MessageBroker,
+  optionalIdentifier,
+  requiredIdentifier,
   sanitizeTerminalText,
   validateMessage,
 } from "./message-broker.js";
 import { BROKER_MESSAGE_TYPE } from "./message-renderers.js";
 import { modelVisibleJson, requireBoundedModelText } from "./model-output.js";
-import { assertChildCommandCapacity } from "./process.js";
+import { assertChildCommandCapacity, selectedChildTools } from "./process.js";
 import {
   MAX_ATTACHED_EXTENSIONS,
   MAX_ATTACHED_SKILLS,
-  MAX_EXTENSION_TOOL_NAME_LENGTH,
   MAX_RESOURCE_PATH_BYTES,
   MAX_SELECTED_TOOLS,
+  MAX_TOOL_NAME_LENGTH,
   resolveResourceAttachments,
+  resolveToolName,
 } from "./resource-attachments.js";
-import { type RuntimeDependencies, SubagentRuntime } from "./runtime.js";
+import { type RuntimeDependencies, type SubagentModelOverrides, SubagentRuntime } from "./runtime.js";
 import { prepareTimeoutArguments, resolveTimeoutMs } from "./timeout.js";
-import {
-  CHILD_CORE_TOOL_NAMES,
-  DEFAULT_SUBAGENT_TOOLS,
-  SUBAGENT_THINKING_LEVELS,
-  type SubagentThinkingLevel,
-} from "./types.js";
+import { subagentToolProgress, subagentToolRenderers } from "./tool-renderers.js";
+import { SUBAGENT_THINKING_LEVELS, type SubagentThinkingLevel } from "./types.js";
 
 const MAX_TASK_BYTES = 50 * 1024;
 const MAX_TOOLS = MAX_SELECTED_TOOLS;
-const CHILD_CORE_TOOL_SET = new Set<string>(CHILD_CORE_TOOL_NAMES);
+const COMMUNICATION_TOOL_SET = new Set<string>(CHILD_COMMUNICATION_TOOL_NAMES);
 const THINKING_LEVEL_SET = new Set<string>(SUBAGENT_THINKING_LEVELS);
 
 const SpawnParameters = Type.Object(
@@ -42,16 +42,41 @@ const SpawnParameters = Type.Object(
       description: "Self-contained task, constraints, and expected result. Maximum 50 KiB.",
       maxLength: MAX_TASK_BYTES,
     }),
+    provider: Type.Optional(
+      Type.String({
+        description: "Exact child provider ID. Defaults to the main agent's effective provider at spawn time.",
+        minLength: 1,
+        maxLength: MAX_BOOTSTRAP_BYTES,
+      }),
+    ),
+    model: Type.Optional(
+      Type.String({
+        description:
+          "Exact model ID within the selected provider. Defaults independently to the main agent's effective model ID at spawn time. Unlisted models fail without fallback.",
+        minLength: 1,
+        maxLength: MAX_BOOTSTRAP_BYTES,
+      }),
+    ),
     tools: Type.Optional(
       Type.Array(
-        StringEnum(CHILD_CORE_TOOL_NAMES, {
-          description: "Available Pi core child work tool name.",
+        Type.String({
+          description: "Exact Pi core tool name or codemode; checked against the child Pi before task delivery.",
+          minLength: 1,
+          maxLength: MAX_TOOL_NAME_LENGTH,
         }),
         {
-          description: "Child work tools. Defaults to read, grep, find, and ls. Communication tools are always added.",
+          description:
+            "Select only the work tools required by this job. Omit or pass [] for no core work tools. Communication tools are always added.",
           maxItems: MAX_TOOLS,
         },
       ),
+    ),
+    mcpServers: Type.Optional(
+      Type.Array(Type.String({ minLength: 1, maxLength: MAX_MCP_SERVER_NAME_LENGTH, pattern: "^[A-Za-z0-9_-]+$" }), {
+        description:
+          "Exact names of configured MCP servers to connect for this job. Defaults to none. Select codemode in tools to call non-direct MCP tools. Only select servers authorized for the task.",
+        maxItems: MAX_MCP_SERVERS,
+      }),
     ),
     skills: Type.Optional(
       Type.Array(
@@ -80,7 +105,7 @@ const SpawnParameters = Type.Object(
               Type.String({
                 description: "Exact extension-specific tool name to activate initially; built-in names are rejected.",
                 minLength: 1,
-                maxLength: MAX_EXTENSION_TOOL_NAME_LENGTH,
+                maxLength: MAX_TOOL_NAME_LENGTH,
               }),
               {
                 description:
@@ -98,9 +123,11 @@ const SpawnParameters = Type.Object(
       ),
     ),
     thinkingLevel: Type.Optional(
-      StringEnum(SUBAGENT_THINKING_LEVELS, {
-        description: "Child thinking level. Defaults to the main agent's effective level.",
-      }),
+      Type.Unsafe<SubagentThinkingLevel>(
+        StringEnum(SUBAGENT_THINKING_LEVELS, {
+          description: "Child thinking level. Defaults to the main agent's effective level.",
+        }),
+      ),
     ),
     timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
   },
@@ -185,19 +212,22 @@ export function registerSubagentTools(
   pi.registerTool({
     name: "subagent_spawn",
     label: "Subagent · Spawn",
+    ...subagentToolRenderers("spawn"),
     description:
-      "Use subagent_spawn to start one Pi subagent job and return its jobId immediately. The task defines the child's specialization; selected core tools and explicit trusted local skills or extensions define its initial capabilities. The job may ask the main agent questions and publishes one asynchronous completion when terminal.",
+      "Use subagent_spawn to start one Pi subagent job and return its jobId immediately. The task defines the child's specialization; selected tools, explicitly named MCP servers, and trusted local attachments define its capabilities. The job may ask the main agent questions and publishes one asynchronous completion when terminal.",
     promptSnippet: "Use subagent_spawn to start one Pi subagent job",
     parameters: SpawnParameters,
     prepareArguments: prepareSpawnArguments,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       throwIfAborted(signal, "Subagent spawn was cancelled");
       assertNotNested();
       const task = validateTask(params.task, "subagent_spawn");
       const tools = resolveTools(params.tools);
+      const mcpServers = resolveMcpServers(params.mcpServers);
       const cwd = ctx.cwd;
       const projectTrusted = ctx.isProjectTrusted();
       const sessionGeneration = runtime.getSessionGeneration();
+      onUpdate?.(subagentToolProgress("spawn"));
       const attachments = await resolveResourceAttachments(
         { skills: params.skills, extensions: params.extensions },
         { cwd, projectTrusted, coreTools: tools, signal },
@@ -209,33 +239,40 @@ export function registerSubagentTools(
       if (ctx.cwd !== cwd || ctx.isProjectTrusted() !== projectTrusted) {
         throw new Error("Subagent spawn context changed during attachment validation; retry the request.");
       }
-      if (tools.includes("codemode") || attachments.extensions.length > 0) {
-        assertChildBootstrapCapacity([...new Set([...attachments.effectiveTools, ...CHILD_COMMUNICATION_TOOL_NAMES])]);
-      }
-      const model = resolveChildModel(ctx, attachments.extensions.length > 0);
-      const thinkingLevel = resolveThinkingLevel(params.thinkingLevel ?? ctx.thinkingLevel ?? pi.getThinkingLevel());
+      const { provider, model, modelOverrides } = resolveChildModel(ctx, params, attachments.extensions.length > 0);
+      const defaultThinkingLevel = resolveThinkingLevel(ctx.thinkingLevel ?? pi.getThinkingLevel());
+      const thinkingLevel = resolveThinkingLevel(params.thinkingLevel ?? defaultThinkingLevel);
       resolveTimeoutMs(params.timeout);
       assertChildCommandCapacity(
         {
           tools,
+          mcpServers,
           skills: attachments.skills,
           extensions: attachments.extensions,
-          model,
           thinkingLevel,
           projectTrusted,
         },
         dependencies.platform,
+      );
+      assertChildBootstrapCapacity(
+        selectedChildTools({ tools, extensions: attachments.extensions }),
+        { provider, model, thinkingLevel },
+        mcpServers.length ? { servers: mcpServers, projectTrusted } : undefined,
       );
       throwIfAborted(signal, "Subagent spawn was cancelled");
       return toolResult(
         runtime.start({
           task,
           tools,
+          mcpServers,
           skills: attachments.skills,
           extensions: attachments.extensions,
           toolSources: attachments.toolSources,
+          provider,
           model,
+          modelOverrides,
           thinkingLevel,
+          defaultThinkingLevel,
           cwd,
           timeout: params.timeout,
           projectTrusted,
@@ -247,12 +284,14 @@ export function registerSubagentTools(
   pi.registerTool({
     name: "subagent_inspect",
     label: "Subagent · Inspect",
+    ...subagentToolRenderers("inspect"),
     description:
       "Use subagent_inspect to return one privacy-filtered snapshot of retained jobs without exposing task text, complete child output, prompts, selected tools, context, credentials, or broker messages.",
     promptSnippet: "Use subagent_inspect to inspect retained subagent jobs",
     parameters: InspectParameters,
-    async execute(_toolCallId, _params, signal) {
+    async execute(_toolCallId, _params, signal, onUpdate) {
       throwIfAborted(signal, "Subagent inspection was cancelled");
+      onUpdate?.(subagentToolProgress("inspect"));
       const jobs = runtime.inspectJobs();
       return toolResult({ jobs: jobs.jobs, omitted: { jobs: jobs.omitted } });
     },
@@ -261,12 +300,14 @@ export function registerSubagentTools(
   pi.registerTool({
     name: "subagent_cancel",
     label: "Subagent · Cancel",
+    ...subagentToolRenderers("cancel"),
     description:
       "Use subagent_cancel to idempotently cancel one queued or running job and release its process, timer, broker credentials, and temporary resources. Terminal jobs remain unchanged.",
     promptSnippet: "Use subagent_cancel to cancel one active subagent job",
     parameters: CancelParameters,
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, onUpdate) {
       throwIfAborted(signal, "Subagent cancellation was cancelled");
+      onUpdate?.(subagentToolProgress("cancel"));
       return toolResult(await runtime.cancel(requiredIdentifier(params.jobId, "jobId")));
     },
   });
@@ -274,13 +315,15 @@ export function registerSubagentTools(
   pi.registerTool({
     name: "subagent_wait",
     label: "Subagent · Wait",
+    ...subagentToolRenderers("wait"),
     description:
       "Use subagent_wait to wait for one job to become terminal. An incoming child request or response interrupts the wait without cancelling the job. A timeout or caller cancellation stops only this wait.",
     promptSnippet: "Use subagent_wait to wait for one subagent job or incoming message",
     parameters: WaitParameters,
     prepareArguments: prepareWaitArguments,
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, onUpdate) {
       const timeoutMs = resolveTimeoutMs(params.timeout);
+      onUpdate?.(subagentToolProgress("wait"));
       return toolResult(await runtime.wait(requiredIdentifier(params.jobId, "jobId"), timeoutMs, signal));
     },
   });
@@ -288,13 +331,15 @@ export function registerSubagentTools(
   pi.registerTool({
     name: "subagent_send",
     label: "Subagent · Send",
+    ...subagentToolRenderers("send"),
     description:
       "Use subagent_send to send one request to an active job or answer one pending child request. For a new request, provide recipient and omit requestId. To answer a request, provide requestId and omit recipient. Provide exactly one of recipient or requestId. An accepted new request interrupts any active child response wait so delivery can proceed without consuming the child's original request.",
     promptSnippet: "Use subagent_send to send or answer one subagent message",
     parameters: SendParameters,
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, onUpdate) {
       throwIfAborted(signal, "Subagent send was cancelled");
       const selection = resolveMainSendArguments(params);
+      onUpdate?.(subagentToolProgress("send"));
       if (selection.kind === "request") {
         if (selection.recipient === "main") {
           throw new Error('The main agent must use an active job ID as recipient, not "main".');
@@ -370,37 +415,77 @@ function validateTask(value: string, toolName: string): string {
 }
 
 function resolveTools(value: unknown): string[] {
-  if (value === undefined) return [...DEFAULT_SUBAGENT_TOOLS];
+  if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > MAX_TOOLS) {
     throw new Error(`Subagent tools must be an array of at most ${MAX_TOOLS} names.`);
   }
   const tools: string[] = [];
   for (const candidate of value) {
-    if (typeof candidate !== "string") throw new Error("Subagent tool names must be strings.");
-    const name = candidate.trim();
-    if (!CHILD_CORE_TOOL_SET.has(name)) {
-      throw new Error(
-        `Unavailable subagent tool: ${sanitizeTerminalText(name).slice(0, 128) || "(empty)"}. Available: ${CHILD_CORE_TOOL_NAMES.join(", ")}.`,
-      );
+    const name = resolveToolName(candidate, "work");
+    if (COMMUNICATION_TOOL_SET.has(name)) {
+      throw new Error(`Subagent communication tool ${name} is added automatically.`);
     }
     if (!tools.includes(name)) tools.push(name);
   }
   return tools;
 }
 
-function resolveChildModel(ctx: ExtensionContext, hasAttachedExtensions: boolean): string {
-  const model = ctx.model;
-  if (!model) throw new Error("Subagent model is unavailable because no main-agent model is selected.");
-  const provider = sanitizeTerminalText(model.provider).slice(0, 128);
-  if (!hasAttachedExtensions && ctx.modelRegistry.getRegisteredProviderIds().includes(model.provider)) {
-    throw new Error(`Subagent model provider ${provider} is unavailable because children disable parent extensions.`);
+function resolveChildModel(
+  ctx: ExtensionContext,
+  overrides: Pick<SpawnArguments, "provider" | "model">,
+  hasAttachedExtensions: boolean,
+): { provider: string; model: string; modelOverrides: SubagentModelOverrides } {
+  // Read the effective parent pair once, after asynchronous attachment preflight.
+  const parent = ctx.model;
+  if (!parent && (overrides.provider === undefined || overrides.model === undefined)) {
+    throw new Error("Subagent model is unavailable because no main-agent model is selected.");
   }
-  if (ctx.modelRegistry.getProviderAuthStatus(model.provider).source === "runtime") {
+  const provider = validateModelIdentifier(
+    overrides.provider === undefined ? parent?.provider : overrides.provider,
+    "provider",
+  );
+  const model = validateModelIdentifier(overrides.model === undefined ? parent?.id : overrides.model, "model");
+  const displayProvider = sanitizeTerminalText(provider).slice(0, 128);
+  if (!hasAttachedExtensions && ctx.modelRegistry.getRegisteredProviderIds().includes(provider)) {
     throw new Error(
-      `Subagent model provider ${provider} uses a process-local runtime API key. Configure stored or environment credentials that child processes can read.`,
+      `Subagent model provider ${displayProvider} is unavailable because children disable parent extensions.`,
     );
   }
-  return `${model.provider}/${model.id}`;
+  if (ctx.modelRegistry.getProviderAuthStatus(provider).source === "runtime") {
+    throw new Error(
+      `Subagent model provider ${displayProvider} uses a process-local runtime API key. Configure stored or environment credentials that child processes can read.`,
+    );
+  }
+  return {
+    provider,
+    model,
+    modelOverrides: {
+      ...(provider !== parent?.provider ? { provider } : {}),
+      ...(model !== parent?.id ? { model } : {}),
+    },
+  };
+}
+
+function validateModelIdentifier(value: unknown, field: "provider" | "model"): string {
+  // Each ID must fit the shared bootstrap before character scans or sanitization.
+  if (
+    typeof value === "string" &&
+    (value.length > MAX_BOOTSTRAP_BYTES || Buffer.byteLength(value, "utf8") > MAX_BOOTSTRAP_BYTES)
+  ) {
+    throw new Error(`Subagent ${field} exceeds the ${MAX_BOOTSTRAP_BYTES}-byte child bootstrap size limit.`);
+  }
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    [...value].some((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f);
+    }) ||
+    sanitizeTerminalText(value) !== value
+  ) {
+    throw new Error(`Subagent ${field} must be a non-empty exact ID without control characters.`);
+  }
+  return value;
 }
 
 function resolveThinkingLevel(value: unknown): SubagentThinkingLevel {
@@ -430,27 +515,9 @@ function resolveMainSendArguments(params: SendArguments): MainSendSelection {
     : { kind: "response", requestId: requestId ?? "", message: params.message };
 }
 
-function optionalIdentifier(value: unknown, field: string): string | undefined {
-  return value === undefined ? undefined : requiredIdentifier(value, field);
-}
-
 function requiredString(value: unknown, field: string): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(`Subagent ${field} is required.`);
   return value.trim();
-}
-
-function requiredIdentifier(value: unknown, field: string): string {
-  const identifier = requiredString(value, field);
-  if (
-    identifier.length > MAX_IDENTIFIER_LENGTH ||
-    [...identifier].some((character) => {
-      const codePoint = character.codePointAt(0) ?? 0;
-      return codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f);
-    })
-  ) {
-    throw new Error(`Subagent ${field} is invalid.`);
-  }
-  return identifier;
 }
 
 function assertNotNested(): void {

@@ -10,7 +10,7 @@ interface BackendFixture {
 
 type BackendFactory = () => SyncBackend | BackendFixture | Promise<SyncBackend | BackendFixture>;
 
-export function registerSyncBackendContractSuite(name: string, create: BackendFactory) {
+export function registerSyncBackendContractSuite(name: string, create: BackendFactory, objectStorage = false) {
   test(`${name} contract: head, revision, snapshot, history, and diagnostics`, async () => {
     await withBackend(create, async (backend) => {
       assert.ok(backend.identity);
@@ -87,6 +87,78 @@ export function registerSyncBackendContractSuite(name: string, create: BackendFa
         });
       });
     }
+
+  test(`${name} contract: exclude-enabled snapshot and head round trip`, async () => {
+    await withBackend(create, async (backend) => {
+      const image = {
+        ...snapshot([{ path: "skills/public.md", content: Buffer.from("public") }]),
+        version: 4,
+        selection: { version: 2 as const, include: ["skills"], exclude: ["skills/private"] },
+      };
+      const published = await backend.publishSnapshot(image, { kind: "missing" });
+      assert.deepEqual(published.head.selection, image.selection);
+      assert.deepEqual(await backend.readSnapshot(published.head.snapshotRef), image);
+      await assert.rejects(
+        backend.publishSnapshot(
+          {
+            ...image,
+            id: "excluded-bytes",
+            files: snapshot([{ path: "skills/private/a.md", content: Buffer.from("private") }]).files,
+          },
+          expectedRemoteHead(published.head),
+        ),
+        /excluded paths/,
+      );
+      assert.equal((await backend.readHead())?.snapshotId, image.id);
+    });
+  });
+
+  if (objectStorage) {
+    test(`${name} contract: stale publication review cannot stage new bytes or change the active head`, async () => {
+      await withBackend(create, async (backend) => {
+        const image = (id: string, content: string) => ({
+          ...snapshot([{ path: "skills/public.md", content: Buffer.from(content) }]),
+          id,
+          version: 5,
+          selection: {
+            version: 3 as const,
+            scope: "agent-directory" as const,
+            include: [],
+            exclude: [],
+            reinclude: [],
+          },
+        });
+        const publishAt = (
+          next: ReturnType<typeof image>,
+          rejectAt: number,
+          expected = expectedRemoteHead(undefined),
+        ) => {
+          let checks = 0;
+          return backend.publishSnapshot(next, expected, {
+            validatePublication: async () => {
+              if (++checks === rejectAt) throw new Error("Ignore policy changed");
+            },
+            onCommit: () => assert.fail("stale policy must not reach the commit boundary"),
+          });
+        };
+        await assert.rejects(publishAt(image("first", "old-policy bytes"), 2), /Ignore policy changed/u);
+        assert.equal(await backend.readHead(), undefined);
+        const current = image("first", "fresh-policy bytes");
+        const accepted = await backend.publishSnapshot(current, { kind: "missing" });
+        assert.deepEqual(await backend.readSnapshot(accepted.head.snapshotRef), current);
+        assert.deepEqual(accepted.head.selection, current.selection);
+
+        const expected = expectedRemoteHead(accepted.head);
+        await assert.rejects(publishAt(image("pending", "verified once"), 3, expected), /Ignore policy changed/u);
+        assert.deepEqual(await backend.readHead(), accepted.head);
+        await assert.rejects(
+          backend.publishSnapshot(image("pending", "other bytes"), expected),
+          SyncBackendConflictError,
+        );
+        assert.deepEqual(await backend.readHead(), accepted.head);
+      });
+    });
+  }
 
   test(`${name} contract: excluded root values never enter portable storage`, async () => {
     await withBackend(create, async (backend) => {

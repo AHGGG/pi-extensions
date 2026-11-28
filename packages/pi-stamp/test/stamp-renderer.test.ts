@@ -6,7 +6,9 @@ import { type Component, visibleWidth } from "@earendil-works/pi-tui";
 import { test } from "vitest";
 import { DEFAULT_STAMP_SETTINGS, type StampSettings } from "../src/format.js";
 import { captureAssistantMetadata } from "../src/metadata.js";
+import { METADATA_PRESETS, METADATA_SETTING_FIELDS } from "../src/metadata-settings.js";
 import { createStampEntryRenderer, isMessageStampData, isToolStampData, STAMP_ENTRY_TYPE } from "../src/stamp.js";
+import { entryRenderOptions } from "./render-options.js";
 
 const USER_TIMESTAMP = new Date(2026, 0, 2, 5, 6, 7, 123).getTime();
 const ASSISTANT_TIMESTAMP = new Date(2026, 0, 2, 5, 6, 9, 456).getTime();
@@ -251,7 +253,7 @@ test("entry renderer reads live settings, uses the callback theme, and stays wid
         previousTimestamp: Date.UTC(2026, 6, 29, 23, 59, 58),
       },
     } as never,
-    { expanded: false },
+    entryRenderOptions(false),
     {
       fg(color: string, text: string) {
         colors.push(color);
@@ -275,7 +277,7 @@ test("entry renderer reads live settings, uses the callback theme, and stays wid
         firstContentAt: Date.UTC(2026, 6, 30, 0, 1, 2, 800),
       },
     } as never,
-    { expanded: false },
+    entryRenderOptions(false),
     { fg: (_color: string, text: string) => text } as never,
   );
   assert.ok(timedComponent);
@@ -292,7 +294,10 @@ test("entry renderer reads live settings, uses the callback theme, and stays wid
     }
   }
 
-  assert.equal(renderer({ data: { version: 99 } } as never, { expanded: false }, { fg: () => "" } as never), undefined);
+  assert.equal(
+    renderer({ data: { version: 99 } } as never, entryRenderOptions(false), { fg: () => "" } as never),
+    undefined,
+  );
 });
 
 test("entry renderer reuses stable output and invalidates width, settings, and themed caches", () => {
@@ -312,7 +317,7 @@ test("entry renderer reuses stable output and invalidates width, settings, and t
         timestamp: Date.UTC(2026, 6, 30, 0, 1, 2),
       },
     } as never,
-    { expanded: false },
+    entryRenderOptions(false),
     {
       fg(_color: string, text: string) {
         styleCalls += 1;
@@ -364,7 +369,7 @@ test("entry renderer invalidates memoized local-time output after a time-zone ch
           timestamp: Date.UTC(2026, 6, 30, 0, 1, 2),
         },
       } as never,
-      { expanded: false },
+      entryRenderOptions(false),
       { fg: (_color: string, text: string) => text } as never,
     );
     assert.ok(component);
@@ -395,7 +400,7 @@ test("entry renderer expands exact timelines from only the observations each ver
         timestamp: Date.UTC(2026, 6, 30, 0, 1, 2, 345),
       },
     } as never,
-    { expanded: true },
+    entryRenderOptions(true),
     theme,
   );
   assert.ok(user);
@@ -419,7 +424,7 @@ test("entry renderer expands exact timelines from only the observations each ver
         completedAt: Date.UTC(2026, 6, 30, 0, 1, 5, 200),
       },
     } as never,
-    { expanded: true },
+    entryRenderOptions(true),
     theme,
   );
   assert.ok(legacyAssistant);
@@ -460,14 +465,14 @@ test("version-6 rendering gates cost since user without requiring assistant meta
     costSinceUser: 0.039,
   } as const;
   const theme = { fg: (_color: string, text: string) => text } as never;
-  const component = renderer({ data } as never, { expanded: false }, theme);
+  const component = renderer({ data } as never, entryRenderOptions(false), theme);
   assert.ok(component);
   assert.deepEqual(
     component.render(80).map((line) => line.trim()),
     ["00:01:02", "est $0.009 · since user $0.039"],
   );
 
-  settings = { ...settings, assistantMetadata: "compact" };
+  settings = { ...settings, ...METADATA_PRESETS.compact };
   assert.deepEqual(
     component.render(80).map((line) => line.trim()),
     ["00:01:02", "test-model · 2 tok · est $0.009 · since user $0.039"],
@@ -484,11 +489,11 @@ test("version-6 rendering gates cost since user without requiring assistant meta
   }
 });
 
-test("diagnostic settings independently control timeline, Thinking, and compact outcomes", () => {
+test("diagnostic settings independently control timeline, Thinking, and stop reasons", () => {
   let settings: StampSettings = {
     ...DEFAULT_STAMP_SETTINGS,
+    ...METADATA_PRESETS.compact,
     timeZone: "UTC",
-    assistantMetadata: "compact",
   };
   const renderer = createStampEntryRenderer(() => settings);
   const assistant = assistantMessage(Date.UTC(2026, 6, 30, 0, 1, 2), "error");
@@ -505,7 +510,7 @@ test("diagnostic settings independently control timeline, Thinking, and compact 
         thinkingLevel: "high",
       },
     } as never,
-    { expanded: true },
+    entryRenderOptions(true),
     { fg: (_color: string, text: string) => text } as never,
   );
   assert.ok(component);
@@ -523,15 +528,15 @@ test("diagnostic settings independently control timeline, Thinking, and compact 
   assert.match(render(), /thinking high/u);
   assert.match(render(), /stop error/u);
 
-  settings = { ...settings, showExactTimeline: true, showThinkingLevel: false };
+  settings = { ...settings, showExactTimeline: true, showPiThinkingLevel: false };
   assert.match(render(), /timeline · created/u);
   assert.doesNotMatch(render(), /thinking high/u);
   assert.match(render(), /stop error/u);
 
   settings = {
     ...settings,
-    showThinkingLevel: true,
-    showCompactAbnormalOutcome: false,
+    showPiThinkingLevel: true,
+    stopReason: "hidden",
   };
   assert.match(render(), /timeline · created/u);
   assert.match(render(), /thinking high/u);
@@ -541,8 +546,8 @@ test("diagnostic settings independently control timeline, Thinking, and compact 
 test("entry renderer composes opt-in assistant metadata, explicit debug details, and tool stamps", () => {
   let settings: StampSettings = {
     ...DEFAULT_STAMP_SETTINGS,
+    ...METADATA_PRESETS.compact,
     timeZone: "UTC",
-    assistantMetadata: "compact",
   };
   const renderer = createStampEntryRenderer(() => settings);
   const assistant = {
@@ -557,7 +562,11 @@ test("entry renderer composes opt-in assistant metadata, explicit debug details,
       },
     ],
   };
-  const metadata = captureAssistantMetadata(assistant);
+  const metadata = captureAssistantMetadata(assistant, {
+    ...METADATA_PRESETS.detailed,
+    showResponseId: true,
+    showDiagnostics: true,
+  });
   assert.ok(metadata);
   const data = {
     version: 5,
@@ -569,15 +578,21 @@ test("entry renderer composes opt-in assistant metadata, explicit debug details,
     thinkingLevel: "high",
   } as const;
   const theme = { fg: (_color: string, text: string) => text } as never;
-  const compact = renderer({ data } as never, { expanded: false }, theme);
+  const compact = renderer({ data } as never, entryRenderOptions(false), theme);
   assert.ok(compact);
   assert.deepEqual(
     compact.render(80).map((line) => line.trim()),
     ["00:01:02", "test-model → actual-model · thinking high · 2 tok · est $0"],
   );
 
-  settings = { ...settings, assistantMetadata: "expanded", responseTiming: "duration" };
-  const debug = renderer({ data } as never, { expanded: true }, theme);
+  settings = {
+    ...settings,
+    ...METADATA_PRESETS.detailed,
+    showResponseId: true,
+    showDiagnostics: true,
+    responseTiming: "duration",
+  };
+  const debug = renderer({ data } as never, entryRenderOptions(true), theme);
   assert.ok(debug);
   assert.deepEqual(
     debug.render(120).map((line) => line.trim()),
@@ -607,15 +622,15 @@ test("entry renderer composes opt-in assistant metadata, explicit debug details,
       outcome: "success",
     },
   } as never;
-  assert.equal(renderer(toolEntry, { expanded: false }, theme), undefined);
+  assert.equal(renderer(toolEntry, entryRenderOptions(false), theme), undefined);
   settings = { ...settings, toolStamps: true };
-  const tool = renderer(toolEntry, { expanded: false }, theme);
+  const tool = renderer(toolEntry, entryRenderOptions(false), theme);
   assert.ok(tool);
   assert.deepEqual(
     tool.render(80).map((line) => line.trim()),
     ["tool read · 1.3s · success"],
   );
-  const expandedTool = renderer(toolEntry, { expanded: true }, theme);
+  const expandedTool = renderer(toolEntry, entryRenderOptions(true), theme);
   assert.ok(expandedTool);
   assert.deepEqual(
     expandedTool.render(80).map((line) => line.trim()),
@@ -638,6 +653,97 @@ test("entry renderer composes opt-in assistant metadata, explicit debug details,
       assert.ok(visibleWidth(line) <= width, `${JSON.stringify(line)} exceeded width ${width}`);
     }
   }
+});
+
+test.each(METADATA_SETTING_FIELDS)("entry renderer invalidates mounted metadata after changing %s", (field) => {
+  const initial: StampSettings = {
+    ...DEFAULT_STAMP_SETTINGS,
+    ...METADATA_PRESETS.detailed,
+    timeZone: "UTC",
+    showExactTimeline: false,
+    showResponseId: true,
+    showDiagnostics: true,
+  };
+  const assistant = {
+    ...assistantMessage(Date.UTC(2026, 6, 30, 0, 1, 2), "error"),
+    responseModel: "actual-model",
+    responseId: "response-1",
+    diagnostics: [{ type: "retry", error: { name: "HTTPError", code: 429 } }],
+    usage: { ...assistantMessage(ASSISTANT_TIMESTAMP).usage, reasoning: 1 },
+  };
+  const metadata = captureAssistantMetadata(assistant, initial);
+  assert.ok(metadata);
+  for (const expanded of [false, true]) {
+    let settings = { ...initial };
+    const renderer = createStampEntryRenderer(() => settings);
+    const component = renderer(
+      {
+        data: { version: 5, role: "assistant", timestamp: assistant.timestamp, metadata, thinkingLevel: "high" },
+      } as never,
+      entryRenderOptions(expanded),
+      { fg: (_color: string, text: string) => text } as never,
+    );
+    assert.ok(component);
+    const before = component.render(240);
+    assert.equal(component.render(240), before);
+    settings = {
+      ...settings,
+      [field]: field === "metadataLayout" ? "compact" : field === "stopReason" ? "hidden" : false,
+    };
+    const after = component.render(240);
+    assert.notEqual(after, before, `Changing ${field} must invalidate the rendered output`);
+    assert.equal(component.render(240), after);
+    if (expanded || (field !== "showResponseId" && field !== "showDiagnostics")) {
+      assert.notDeepEqual(after, before, `Changing ${field} must change visible metadata`);
+    }
+    for (const width of [0, 1, 4, 8, 12, 80]) {
+      assert.ok(component.render(width).every((line) => visibleWidth(line) <= width));
+    }
+  }
+});
+
+test("old persisted debug values stay hidden until their own flags and transcript expansion permit them", () => {
+  const assistant = {
+    ...assistantMessage(Date.UTC(2026, 6, 30, 0, 1, 2)),
+    responseId: "old-response-id",
+    diagnostics: [{ type: "old-retry", error: { name: "HTTPError", code: 429 } }],
+  };
+  const metadata = captureAssistantMetadata(assistant, {
+    ...METADATA_PRESETS.detailed,
+    showResponseId: true,
+    showDiagnostics: true,
+  });
+  assert.ok(metadata);
+  const data = { version: 4, role: "assistant", timestamp: assistant.timestamp, metadata } as const;
+  const snapshot = JSON.stringify(data);
+  for (const expanded of [false, true]) {
+    for (const metadataLayout of ["compact", "expanded"] as const) {
+      let settings: StampSettings = {
+        ...DEFAULT_STAMP_SETTINGS,
+        ...METADATA_PRESETS.detailed,
+        metadataLayout,
+        timeZone: "UTC",
+        showExactTimeline: false,
+      };
+      const renderer = createStampEntryRenderer(() => settings);
+      const component = renderer({ data } as never, entryRenderOptions(expanded), {
+        fg: (_color: string, text: string) => text,
+      } as never);
+      assert.ok(component);
+      const render = () => component.render(240).map((line) => line.trim());
+      assert.doesNotMatch(render().join("\n"), /debug|old-response-id|old-retry|HTTPError/u);
+      settings = { ...settings, ...METADATA_PRESETS.none, metadataLayout };
+      assert.deepEqual(render(), ["00:01:02"]);
+      settings = { ...settings, showResponseId: true };
+      assert.deepEqual(render(), expanded ? ["00:01:02", "debug · response id old-response-id"] : ["00:01:02"]);
+      settings = { ...settings, showResponseId: false, showDiagnostics: true };
+      assert.deepEqual(
+        render(),
+        expanded ? ["00:01:02", "debug · diagnostics 1", "debug · old-retry · HTTPError · code 429"] : ["00:01:02"],
+      );
+    }
+  }
+  assert.equal(JSON.stringify(data), snapshot);
 });
 
 test("Pi persists version-6 stamp entries across reopen without adding them to model context", (t) => {

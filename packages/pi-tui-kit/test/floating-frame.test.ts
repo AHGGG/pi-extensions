@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { CURSOR_MARKER, TuiAltScreen, TuiMainScreen, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
+import { test } from "vitest";
+import { FloatingFrame } from "../src/floating-frame.js";
+import { FullscreenTerminal } from "../src/testing/fullscreen-harness.js";
+
+for (const Renderer of [TuiMainScreen, TuiAltScreen]) {
+  test(`${Renderer.name}: passive and capturing frames share native focus and restore only owned input`, () => {
+    const terminal = new FullscreenTerminal();
+    const tui = new Renderer(terminal);
+    const received: string[] = [];
+    const main = {
+      render: () => ["Main editor"],
+      invalidate() {},
+      handleInput: (key: string) => received.push(`main:${key}`),
+    };
+    const dialog = { ...main, handleInput: (key: string) => received.push(`dialog:${key}`) };
+    tui.addChild(main);
+    tui.setFocus(main);
+    tui.start();
+    try {
+      const focus: boolean[] = [];
+      const make = (nonCapturing: boolean, prefix: string) =>
+        new FloatingFrame({
+          getTerminalSize: () => terminal,
+          initialBounds: () => ({ col: 4, row: 2, width: 23, height: 8 }),
+          minSize: { columns: 20, rows: 6 },
+          requestRender: () => tui.requestRender(),
+          styleTitle: (s) => s,
+          styleBorder: (s) => s,
+          title: () => ` ${prefix} `,
+          overlay: { nonCapturing },
+          body: {
+            render: () => [prefix],
+            invalidate() {},
+            setFocused: (value) => focus.push(value),
+            handleInput: (key) => received.push(`${prefix}:${key}`),
+          },
+        });
+      const passive = make(true, "passive");
+      const preview = tui.showOverlay(passive, passive.overlayOptions);
+      tui.renderNow();
+      const initial = preview.getBounds();
+      assert.deepEqual(initial, { col: 4, row: 2, width: 23, height: 8 });
+      terminal.input("a");
+      passive.move(8, 3);
+      passive.resize(2, 1);
+      tui.renderNow();
+      assert.deepEqual(preview.getBounds(), { col: 12, row: 5, width: 25, height: 9 });
+      const previous = tui.getFocusedComponent();
+      preview.focus();
+      terminal.input("b");
+      preview.unfocus({ target: previous });
+      terminal.input("c");
+      preview.setHidden(true);
+      const other = tui.showOverlay(dialog);
+      terminal.input("d");
+      preview.hide();
+      assert.equal(other.isFocused(), true);
+      other.hide();
+      const modal = make(false, "modal");
+      const interaction = tui.showOverlay(modal, modal.overlayOptions);
+      terminal.input("e");
+      interaction.hide();
+      terminal.input("f");
+      assert.deepEqual(received, ["main:a", "passive:b", "main:c", "dialog:d", "modal:e", "main:f"]);
+      assert.deepEqual(focus, [true, false, true, false]);
+    } finally {
+      tui.stop();
+    }
+  });
+}
+
+test.each([{ capture: true }, { handled: true }, { focus: true }])(
+  "native fullscreen delivers body drag and release outside the frame after a %j press",
+  (claim) => {
+    const terminal = new FullscreenTerminal();
+    const tui = new TuiAltScreen(terminal);
+    const events: [string, number, number][] = [];
+    const frame = new FloatingFrame({
+      getTerminalSize: () => terminal,
+      initialBounds: () => ({ col: 4, row: 2, width: 23, height: 8 }),
+      minSize: { columns: 20, rows: 6 },
+      requestRender: () => tui.requestRender(),
+      styleTitle: (s) => s,
+      styleBorder: (s) => s,
+      title: () => " Mouse ",
+      body: {
+        render: () => [],
+        invalidate() {},
+        handleMouse: (event) => {
+          events.push([event.type, event.x, event.y]);
+          if (event.type === "press") return claim;
+        },
+      },
+    });
+    tui.start();
+    try {
+      const handle = tui.showOverlay(frame, frame.overlayOptions);
+      tui.renderNow();
+      const mouse = (code: number, x: number, y: number, suffix = "M") =>
+        terminal.input(`\x1b[<${code};${x + 1};${y + 1}${suffix}`);
+      mouse(0, 6, 4);
+      mouse(32, 35, 6);
+      mouse(0, 40, 11, "m");
+      assert.deepEqual(events, [
+        ["press", 1, 1],
+        ["drag", 30, 3],
+        ["release", 35, 8],
+      ]);
+      mouse(0, 4, 8, "m");
+      assert.equal(events.length, 3);
+      handle.hide();
+    } finally {
+      tui.stop();
+    }
+  },
+);
+
+test.for([
+  { name: "top", x: 1, y: 0, horizontal: 0, vertical: -1 },
+  { name: "top after a wide title", x: 13, y: 0, horizontal: 0, vertical: -1 },
+  { name: "bottom", x: 13, y: 9, horizontal: 0, vertical: 1 },
+  { name: "left", x: 0, y: 5, horizontal: -1, vertical: 0 },
+  { name: "right", x: 25, y: 5, horizontal: 1, vertical: 0 },
+  { name: "top left", x: 0, y: 0, horizontal: -1, vertical: -1 },
+  { name: "top right", x: 25, y: 0, horizontal: 1, vertical: -1 },
+  { name: "bottom left", x: 0, y: 9, horizontal: -1, vertical: 1 },
+  { name: "bottom right", x: 25, y: 9, horizontal: 1, vertical: 1 },
+  { name: "existing bottom-right grip", x: 24, y: 9, horizontal: 1, vertical: 1 },
+])("native fullscreen resizes from $name and keeps the opposite edges fixed", (edge, t) => {
+  const terminal = new FullscreenTerminal();
+  const tui = new TuiAltScreen(terminal);
+  const editor = { render: () => ["Main editor"], invalidate() {} };
+  const initial = { col: 12, row: 8, width: 26, height: 10 };
+  const events: string[] = [];
+  const frame = new FloatingFrame({
+    getTerminalSize: () => terminal,
+    initialBounds: () => initial,
+    minSize: { columns: 18, rows: 6 },
+    requestRender: () => tui.requestRender(),
+    styleBorder: (s) => s,
+    styleTitle: (s) => s,
+    title: () => " 視窗 ",
+    overlay: { nonCapturing: true },
+    body: {
+      render: () => [],
+      invalidate() {},
+      handleMouse: ({ type }) => {
+        events.push(type);
+        return { handled: true };
+      },
+    },
+  });
+  tui.addChild(editor);
+  tui.setFocus(editor);
+  tui.start();
+  const handle = tui.showOverlay(frame, frame.overlayOptions);
+  t.onTestFinished(() => {
+    handle.hide();
+    tui.stop();
+  });
+  tui.renderNow();
+  const x = initial.col + edge.x;
+  const y = initial.row + edge.y;
+  const mouse = (code: number, dx: number, dy: number, release = false) => {
+    terminal.input(`\x1b[<${code};${x + dx + 1};${y + dy + 1}${release ? "m" : "M"}`);
+    tui.renderNow();
+  };
+  const { horizontal, vertical } = edge;
+  mouse(0, 0, 0);
+  assert.deepEqual(handle.getBounds(), initial);
+  mouse(32, -30 * horizontal || 2, -12 * vertical || 2);
+  assert.deepEqual(handle.getBounds(), {
+    col: horizontal < 0 ? 20 : 12,
+    row: vertical < 0 ? 12 : 8,
+    width: horizontal ? 18 : 26,
+    height: vertical ? 6 : 10,
+  });
+  mouse(32, horizontal < 0 ? -x : terminal.columns - 1 - x, vertical < 0 ? -y : terminal.rows - 1 - y);
+  assert.deepEqual(handle.getBounds(), {
+    col: horizontal < 0 ? 0 : 12,
+    row: vertical < 0 ? 0 : 8,
+    width: horizontal < 0 ? 38 : horizontal > 0 ? 68 : 26,
+    height: vertical < 0 ? 18 : vertical > 0 ? 16 : 10,
+  });
+  mouse(0, 3 * horizontal || 2, 2 * vertical || 2, true);
+  assert.deepEqual(handle.getBounds(), {
+    col: horizontal < 0 ? 9 : 12,
+    row: vertical < 0 ? 6 : 8,
+    width: horizontal ? 29 : 26,
+    height: vertical ? 12 : 10,
+  });
+  assert.deepEqual(events, []);
+  assert.equal(tui.getFocusedComponent(), editor);
+});
+
+test("floating frame reports bounded viewports, preserves cursor cells, and does not move a focused editor on drag", () => {
+  const size = { columns: 100, rows: 30 };
+  let invalidations = 0;
+  let renders = 0;
+  const bodyEvents: TuiMouseEvent[] = [];
+  const frame = new FloatingFrame({
+    getTerminalSize: () => size,
+    initialBounds: ({ columns, rows }) => ({ col: columns, row: rows, width: 26, height: 11 }),
+    minSize: { columns: 19, rows: 7 },
+    requestRender: () => renders++,
+    styleBorder: (value) => value,
+    styleTitle: (value) => value,
+    title: () => " draft ",
+    body: {
+      invalidate: () => invalidations++,
+      render: () => [`${CURSOR_MARKER}草稿`],
+      handleMouse: (event) => {
+        bodyEvents.push(event);
+        return { handled: true };
+      },
+    },
+  });
+  frame.invalidate();
+  frame.invalidate();
+  assert.equal(invalidations, 2);
+  assert.deepEqual(frame.bounds, { col: 74, row: 19, width: 26, height: 11 });
+  frame.move(-8, -5);
+  const mouse = (type: TuiMouseEvent["type"], x: number, y: number) =>
+    frame.handleMouse({
+      type,
+      button: "left",
+      x,
+      y,
+      screenX: frame.bounds.col + x,
+      screenY: frame.bounds.row + y,
+      width: 26,
+      height: 11,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+  assert.deepEqual(mouse("press", 25, 10), { capture: true });
+  assert.deepEqual(mouse("release", 28, 12), { handled: true });
+  assert.deepEqual(frame.bounds, { col: 66, row: 14, width: 29, height: 13 });
+  assert.equal(renders, 2);
+  assert.deepEqual(mouse("wheel", 2, 2), { handled: true });
+  assert.equal(bodyEvents[0]?.x, 1);
+  assert.equal(bodyEvents[0]?.y, 1);
+  const clean = frame.render(frame.bounds.width);
+  assert.equal(clean.length, 13);
+  assert.ok(clean[1]?.includes(CURSOR_MARKER));
+  assert.ok(clean.every((line) => visibleWidth(line) === 29));
+  Object.assign(size, { columns: 2, rows: 1 });
+  assert.deepEqual(frame.viewport, { columns: 2, rows: 1 });
+  assert.deepEqual(frame.bounds, { col: 0, row: 0, width: 2, height: 1 });
+  assert.equal(visibleWidth(frame.render(2)[0] ?? ""), 2);
+  Object.assign(size, { columns: 0, rows: 0 });
+  assert.deepEqual(frame.render(0), []);
+  Object.assign(size, { columns: 100, rows: 30 });
+  assert.deepEqual(frame.bounds, { col: 66, row: 14, width: 29, height: 13 });
+});

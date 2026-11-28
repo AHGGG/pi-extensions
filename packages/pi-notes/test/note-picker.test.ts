@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import {
   CURSOR_MARKER,
+  getKeybindings,
   isKittyProtocolActive,
+  KeybindingsManager,
   type KeyId,
   matchesKey,
+  setKeybindings,
   setKittyProtocolActive,
+  TUI_KEYBINDINGS,
+  TuiAltScreen,
+  TuiMainScreen,
   visibleWidth,
 } from "@earendil-works/pi-tui";
+import { FullscreenTerminal } from "@narumitw/pi-tui-kit/testing";
 import { afterEach, test, vi } from "vitest";
 import { NotePicker, resolveNoteDeleteKey } from "../src/note-picker.js";
 import type { MarkdownEntry } from "../src/storage.js";
@@ -372,6 +379,35 @@ test("Escape returns Back and Ctrl+C remains a hard Close under remapped cancell
   assert.deepEqual(close.result(), { kind: "close", selectedPath: "one.md" });
 });
 
+test("paste-prefix Node timers are unreferenced and canceled by paste completion and disposal", () => {
+  const timeout = vi.spyOn(globalThis, "setTimeout");
+  const clear = vi.spyOn(globalThis, "clearTimeout");
+  const { picker, result } = createPicker([note("one.md")]);
+  try {
+    picker.handleInput("\u001b[");
+    const first = timeout.mock.results.at(-1)?.value as NodeJS.Timeout | undefined;
+    assert.ok(first);
+    assert.equal(first.hasRef(), false);
+    picker.handleInput("200~one\u001b[201~");
+    assert.ok(clear.mock.calls.some(([handle]) => handle === first));
+    assert.equal(result(), undefined);
+
+    picker.handleInput("\u001b[");
+    const second = timeout.mock.results.at(-1)?.value as NodeJS.Timeout | undefined;
+    assert.ok(second);
+    assert.notEqual(second, first);
+    assert.equal(second.hasRef(), false);
+    picker.dispose();
+    picker.dispose();
+    assert.equal(clear.mock.calls.filter(([handle]) => handle === second).length, 1);
+    assert.equal(result(), undefined);
+  } finally {
+    picker.dispose();
+    timeout.mockRestore();
+    clear.mockRestore();
+  }
+});
+
 test("disposing clears a buffered paste prefix without dispatching it", () => {
   vi.useFakeTimers();
   const { picker, result } = createPicker([note("one.md")]);
@@ -405,11 +441,18 @@ const deleteKeyCases: readonly {
     expected: "f7",
   },
   {
-    name: "skips invalid configured strings",
-    deleteKeys: ["meta+x", "ctrl+ctrl+x", "f8"],
+    name: "skips invalid configured strings and retains literal-plus rejection",
+    deleteKeys: ["meta+x", "ctrl+ctrl+x", "+", "ctrl++", "ctrl+", "\u0000f8", "f8"],
     reserved: {},
     search: false,
     expected: "f8",
+  },
+  {
+    name: "retains legacy modifier order for protocol lookups",
+    deleteKeys: ["CTRL+ALT+X"],
+    reserved: {},
+    search: false,
+    expected: "alt+ctrl+x",
   },
   {
     name: "skips printable search collisions",
@@ -536,3 +579,50 @@ test("paste-prefix routing rejects a split legacy delete encoding but retains it
   setKittyProtocolActive(true);
   assert.equal(resolveNoteDeleteKey(keys as never, false), "alt+ctrl+[");
 });
+
+for (const fullscreen of [false, true]) {
+  test.each([
+    { name: "PageDown", key: "pageDown" as const, data: "\u001b[6~" },
+    { name: "Ctrl+V", key: "ctrl+v" as const, data: "\u0016" },
+  ])(`native ${fullscreen ? "fullscreen" : "regular"} note paging: $name`, ({ key, data }) => {
+    const previous = getKeybindings();
+    setKeybindings(
+      new KeybindingsManager(TUI_KEYBINDINGS, {
+        "tui.altScreen.pageDown": key,
+        "tui.altScreen.search": "ctrl+q",
+      }),
+    );
+    const terminal = new FullscreenTerminal();
+    terminal.rows = 16;
+    const host = fullscreen ? new TuiAltScreen(terminal, false) : new TuiMainScreen(terminal, false);
+    const { picker, result } = createPicker(
+      Array.from({ length: 24 }, (_, index) => note(`note-${index}.md`)),
+      { rows: terminal.rows, bindings: { "tui.select.pageDown": [key] } },
+    );
+    try {
+      assert.equal(picker.capturesViewportInput, true);
+      host.addChild(picker);
+      host.setFocus(picker);
+      host.start();
+      host.renderNow(true);
+      terminal.input(data);
+      // The search Input remains editable, but bracketed paste must not execute paging bytes.
+      terminal.input("\u001b[200~note\u0016\u001b[201~");
+      assert.match(picker.render(80).join("\n"), /Search: .*note/u);
+      assert.ok(picker.render(80).join("\n").includes(CURSOR_MARKER));
+      if (fullscreen) {
+        terminal.input("\u0011");
+        host.renderNow(true);
+        assert.notEqual(host.getFocusedComponent(), picker);
+        terminal.input("\u001b");
+        assert.equal(host.getFocusedComponent(), picker);
+      }
+      terminal.input("\u0003");
+      assert.deepEqual(result(), { kind: "close", selectedPath: "note-7.md", query: "note" });
+    } finally {
+      picker.dispose();
+      host.stop({ preserveScreen: true });
+      setKeybindings(previous);
+    }
+  });
+}

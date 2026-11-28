@@ -1,5 +1,106 @@
 # @narumitw/pi-goal
 
+## 0.55.9
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.55.8
+
+### Patch Changes
+
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
+## 0.55.7
+
+### Patch Changes
+
+- 0f16fc4: Reject compact Goal checkpoints that depend on duplicate entry IDs or out-of-order parents in a session file. Full checkpoints are unchanged.
+
+## 0.55.6
+
+### Patch Changes
+
+- 9387b83: Restore Goal checkpoints that refer to an earlier objective on the same branch. New checkpoints still store the full objective so older versions can read them.
+
+## 0.55.5
+
+### Patch Changes
+
+- bc8c3d3: Show a short preview of the completion summary instead of the original objective in the Goal completion notification.
+- 03e02fd: Preserve quotes, line breaks, and internal whitespace in `/goal` and `/goal edit` objectives, including when `--tokens` is set.
+
+## 0.55.4
+
+### Patch Changes
+
+- Updated dependencies [1cbb470]
+  - @narumitw/pi-tui-kit@0.71.0
+
+## 0.55.3
+
+### Patch Changes
+
+- ff27729: Keep the waiting footer short and render `goal_wait` with a compact reason preview, resume guidance, and expandable diagnostic details. Preserve tool payloads and waiting behavior.
+
+## 0.55.2
+
+### Patch Changes
+
+- 35d526b: Keep one assistant-usage checkpoint per session so accounting after ordinary tool completions processes only new entries, with constant retained cache state. Recount safely on divergent branches and reloads without changing budget enforcement or goal-state snapshot frequency.
+
+## 0.55.1
+
+### Patch Changes
+
+- Updated dependencies [cf7b63d]
+  - @narumitw/pi-tui-kit@0.70.0
+
+## 0.55.0
+
+### Minor Changes
+
+- 2b3d1d2: Add default-off `retryUsageLimits` recovery for recognized provider quota errors. When enabled, Goal retains its identity and workflow ownership in active waiting, then schedules recovery through the settled-idle dispatcher using an applicable public reset hint or a 15-minute fallback. No usage service is required.
+  
+  Only work-free, directly quota-rejected scheduled recovery requests are exempt from automatic-work and no-progress counters. Provider-reported token usage always counts; successful work, partial work, original requests, and native retries retain existing accounting.
+  
+  Recovery can make paid requests and wait indefinitely for billing, credit, or entitlement action. Disabling it cancels pending quota recovery; enabling it does not restart an already stopped Goal. Native retry and ordinary external-wait policies remain unchanged.
+
+## 0.54.17
+
+### Patch Changes
+
+- 5f92841: Use Pi's native provider retry and context-overflow classifiers without Goal-owned retry patterns or usage/authentication vetoes. Keep unclassified assistant errors in deadline-free active waiting without adding a retry, including premature stream closures, invalid requests, authentication failures, and empty error messages. Preserve Goal identity and managed-run ownership until wake, completion, or explicit cancellation; permanent failures can wait indefinitely. Select final recognized usage limits after native recovery, and pause when Pi reports a cancelled run or automatic compaction. Preserve active waiting after native retry-only cancellation; use `/goal pause` for an explicit pause. Keep safety limits and automatic accounting through native truncated-response compaction. Preserve pending errors across threshold compaction and block failed native compaction recovery.
+
+## 0.54.16
+
+### Patch Changes
+
+- 5c09977: Treat prematurely closed connections and prematurely ended streams as retryable Goal interruptions, including proxy-wrapped HTTP 400 errors. Keep the Goal active through the existing provider-recovery wait instead of marking it blocked.
+- 6c843a2: Store independent Goal state snapshots in session history so later accounting and waiting-state updates do not change earlier entries. Keep in-memory history aligned with JSONL records and preserve append-time state during deferred writes and branch restoration.
+- Updated dependencies [4f79c28]
+  - @narumitw/pi-tui-kit@0.69.1
+
+## 0.54.15
+
+### Patch Changes
+
+- e484010: Include the existing package-root CHANGELOG.md in extension tarballs so Pi can show native update notices. Keep Changesets version headings and Pi's first-observation and collapseChangelog behavior unchanged.
+- Updated dependencies [54f2700]
+- Updated dependencies [6c76ef1]
+  - @narumitw/pi-tui-kit@0.69.0
+
+## 0.54.14
+
+### Patch Changes
+
+- 9d3e0d7: Prevent passive UI timers from keeping Node alive while preserving status expiry, settings reloads, paste handling, and cleanup.
+- Updated dependencies [9d3e0d7]
+  - @narumitw/pi-tui-kit@0.68.1
+
 ## 0.54.13
 
 ### Patch Changes
