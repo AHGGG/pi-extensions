@@ -8,6 +8,7 @@ import { loadConfig, syncCheckConfigFingerprint } from "../src/settings/config.j
 import { localConfigPath } from "../src/settings/config-file.js";
 import { describeManagerState } from "../src/ui/manager-state.js";
 import { createSyncAttentionController } from "../src/ui/sync-attention.js";
+import { adoptFixtureRoot } from "./daemon-test-helpers.js";
 import { v3S3Settings, withTempHome } from "./helpers.js";
 import { contextUi, deferred, inspectionFixture, observeCheckCompletion } from "./startup-check-helpers.js";
 
@@ -83,7 +84,8 @@ test("manager uses local observation without remote requests and drops it after 
     try {
       const manager = await describeManagerState(undefined, undefined, undefined, observation);
       assert.equal(manager.observation, observation);
-      assert.match(manager.title, /Check-time observation only/u);
+      assert.match(manager.title, /Observed 2026-09-06T12:00:00\.000Z:/u);
+      assert.doesNotMatch(manager.title, /Remote status: Not checked|Already in sync/u);
       assert.match(manager.title, /No changes detected since last sync/u);
       await fs.writeFile(localConfigPath(), JSON.stringify(v3S3Settings({ automatic: false })));
       assert.equal((await describeManagerState(undefined, undefined, undefined, observation)).observation, undefined);
@@ -94,11 +96,12 @@ test("manager uses local observation without remote requests and drops it after 
   });
 });
 
-for (const route of ["", "status", "sync --yes", "files", "use work", "migrate-state --yes"]) {
+for (const route of ["", "diff", "sync --yes", "files", "use work", "migrate-state --yes"]) {
   test(`foreground ${route || "manager"} preempts background checking without racing its lock`, async () => {
     await withTempHome(async (agentDir) => {
       await fs.mkdir(agentDir, { recursive: true });
       await fs.writeFile(localConfigPath(), JSON.stringify(v3S3Settings({ automatic: true })));
+      await adoptFixtureRoot(agentDir);
       const { default: sync } = await import("../src/sync-extension.js");
       const entered = deferred();
       let aborted = false;
@@ -123,7 +126,7 @@ for (const route of ["", "status", "sync --yes", "files", "use work", "migrate-s
         }),
         loadSyncOperations: async () =>
           ({
-            status: async () => {
+            diff: async () => {
               assert.ok(aborted);
               runs++;
             },
@@ -145,7 +148,7 @@ for (const route of ["", "status", "sync --yes", "files", "use work", "migrate-s
       await entered.promise;
       await mock.commands.get("sync")?.handler(route, context.ctx);
       assert.ok(aborted);
-      assert.equal(runs, ["status", "sync --yes", "use work"].includes(route) ? 1 : 0);
+      assert.equal(runs, ["diff", "sync --yes", "use work"].includes(route) ? 1 : 0);
       assert.equal(context.widgets.get("sync:attention"), undefined);
       assert.ok(context.notifications.every((n) => !/already running|currently running/iu.test(n.message)));
       await mock.events.get("session_shutdown")?.[0]?.({ reason: "reload" }, context.ctx);
@@ -157,6 +160,7 @@ test("replacement sessions sharing a UI cannot inherit a late failure or clear n
   await withTempHome(async (agentDir) => {
     await fs.mkdir(agentDir, { recursive: true });
     await fs.writeFile(localConfigPath(), JSON.stringify(v3S3Settings({ automatic: true })));
+    await adoptFixtureRoot(agentDir);
     const { default: sync } = await import("../src/sync-extension.js");
     const entered = deferred();
     let calls = 0;

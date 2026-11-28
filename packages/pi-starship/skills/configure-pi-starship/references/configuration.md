@@ -10,8 +10,9 @@ The only configuration source is:
 <getAgentDir()>/pi-starship.toml
 ```
 
-When this file is absent, the extension uses its palette-free default without creating the file or its parent directory.
-The built-in root is the explicit sequence `$brand$model$thinking$directory` `$git_branch$git_status$activity$context$time`; it does not start the opt-in GitHub PR query.
+When this file is absent, the extension uses Pi's native footer without creating the file or its parent directory.
+The built-in Starship example remains an editing seed; saving it enables a Starship footer, not Pi's native footer.
+Its root is the explicit sequence `$brand$model$thinking$directory` `$git_branch$git_status$activity$context$time`; it does not start the opt-in GitHub PR query.
 The first successful settings save creates the file atomically.
 Existing malformed documents are never overwritten.
 
@@ -23,41 +24,60 @@ Open the interactive menu in TUI mode:
 /starship
 ```
 
-Choose **Customize footer** to edit the TOML.
+Choose **Configure with agent** for edits and explanations.
+The compatibility command `/starship settings` retains the raw TOML editor.
 Closing the editor validates the draft and opens a scrollable preview with **Apply changes…**, **Continue editing**, and **Discard draft**.
 Saving requires separate confirmation, then atomically updates the file and active footer.
 Manual TOML edits load at the next `session_start`, including `/reload` and session replacement.
 Cancellation, disposal, invalid drafts, write failures, and runtime application failures preserve the previous file and footer.
 
-The bundled `configure-pi-starship` skill uses a separate external-edit workflow.
+Choose **Configure with agent** for a separate, temporary configuration conversation with the bundled skill and `read`, `write`, and `edit` tools.
+The agent can write only its private draft, not the active settings file; validated mutations update the preview without `/reload`, and invalid mutations retain the last valid preview.
+Reads cover immutable disk and loaded-document snapshots, normalized active public TOML, source/path/health/diagnostics, module inspection, the private draft, and bundled skill/source documents; the draft is limited to 64 KiB.
+These read-only documents are fixed at chat opening and do not change with draft previews or later runtime updates.
+The disk baseline can differ from the loaded document after external edits; normalized TOML excludes comments, unknown fields, parser ASTs, and private selectors while preserving effective replacement order.
+Module inspection includes states, current previews, reachability, variables, style-rule metadata, display rules, and reasons from existing runtime data without starting collectors.
+When runtime inspection or loaded text is unavailable, report that limit instead of guessing.
+The ordinary main-session skill has no live runtime access; direct active-state questions to this hosted chat.
+The preview uses cached data without starting module commands or network requests.
+During a response, normal submission queues steering for the next assistant turn; the configured app.message.followUp action queues work after natural completion and submits normally when idle.
+The app.message.dequeue action restores pending messages to the editor; these message actions use Pi's native precedence, including explicit history bindings.
+The configured cancel action stops a response and restores undelivered messages; when idle, it leaves the conversation open without opening a menu. Editor actions win cancel-key collisions, with Escape as a stop fallback unless assigned to an editor action.
+Failed or aborted responses restore undelivered input without automatic restart.
+Ctrl+C discards the flow, clears both queues, and restores the active footer unless its session was replaced.
+When idle with a valid draft, Ctrl+S opens the Save draft as profile flow directly; its gray editor-border hint switches to F2 if Ctrl+S is reserved, or is omitted when both keys conflict.
+Saving requires exact-draft review and a profile name; invalid or existing names are rejected without overwriting a profile.
+After saving, the host asks whether to apply that profile through managed History and atomic replacement; declining keeps the profile without changing active settings.
+Cancelling naming returns to the chat without saving; closing or session replacement removes the temporary draft, not any saved profile.
+Application checks the initial disk snapshot, loaded revision, and saved profile identity, blocks detected concurrent changes, and warns before explicitly repairing an invalid original.
+Chat content and settings read by the agent go to the selected model provider; the child uses the opening model/thinking selection with Pi authentication, has no shell tool, and does not persist its transcript or change the main conversation.
+The fullscreen view uses Pi's native user/assistant/tool message components. Short gray status and control labels sit on the editor borders; the live preview ends at the terminal bottom, in the saved footer's position.
+It shows recent output with read-only tool results; saving opens an exact-draft review.
+Choose **Continue** to leave the save review; cancelling the review discards the flow without publishing.
+
+Outside this hosted chat, the bundled `configure-pi-starship` skill uses a separate external-edit workflow.
 Before its apply script replaces an existing document, it preserves the inspected document under `<getAgentDir()>/pi-starship/pi-starship-YYYYMMDDHHmm.toml`; these backups use local time and remain after a successful apply.
 Backups are written and flushed under a private temporary name, atomically renamed to their final private file, and followed by flushes of the backup directory and its parent directory before publication continues; a recoverable failure removes the owned temporary file and preserves the active document.
 If configuration publication fails after that backup is durable, the failure reports its retained path; cleanup failures report both their operation and cause without hiding the primary failure.
 A missing document creates no backup, and a backup with the same minute name blocks publication when observed before rename; this check does not provide cross-process locking.
 The interactive `/starship` flows do not invoke this script. They preserve replaced documents in the separate recovery history described below; existing skill backups remain available read-only in History.
 
-The main menu also exposes **Profiles**, **Presets**, **Explain footer**, **Modules**, **Configuration**, **Help**, and **Restore built-in…**.
-Explain footer uses the current immutable runtime snapshot to list each currently showing non-empty module once with its rendered value and description; it starts no new collection work.
-Modules opens a bounded searchable inspector for every registered module.
-Its textual states distinguish **Showing**, **Empty**, **Disabled**, **Not in format**, and **Unavailable** only when the current footer cannot provide an inspection snapshot.
-Module detail shows the current preview when available, description, root reference and reachability, format variables, style fields, supported style-rule selectors, configured rule count, display rules, and the known reason for absent output.
-Both views are read-only and do not create or update the settings document.
-
-Configuration contains **Overview**, **Effective configuration**, **Settings document**, **Reload from disk**, **History**, **Share settings as Gist…**, and **Import settings from Gist…** on one nested level.
+The main menu orders **Configure with agent**, **Presets**, **Profiles**, **Configuration**, **Restore built-in…**, and **Help**.
+Configuration shows state, source, settings path, health, and all current warnings above **Reload from disk…**, **Share settings as Gist…**, **Import settings from Gist…**, and **History**.
+Configured selection page-up/page-down actions scroll the summary without moving the selected action; selection and cancellation bindings take priority when bindings conflict.
+The focused action remains visible at small terminal heights; enlarge an extremely short terminal to read the summary.
 Gist actions use `gh` authentication for github.com and transfer only `pi-starship.toml`, limited to 64 KiB; sharing includes comments and unknown fields and requires review and confirmation before creating an unlisted Gist.
 Unlisted Gists are readable by anyone with the link; remove sensitive data before sharing, and check GitHub before retrying a cancelled or failed upload because a remote Gist may already exist.
 Import accepts a Gist ID or URL, validates the complete document, requires raw TOML review, footer preview, and full-replacement confirmation, and preserves the previous document before applying; review untrusted settings for command execution and network access before accepting.
-Overview combines state, source, path, health, and bounded diagnostics.
-Effective configuration shows deterministic catalog-ordered public TOML from the normalized state currently in use; comments, unknown fields, parser ASTs, and private runtime selectors are excluded.
-Ordered legacy substitution maps and structured arrays keep their effective replacement order in this projection.
-Settings document shows the exact loaded UTF-8 text through a terminal-safe, cell-aware read-only review without changing the raw payload.
-A missing file is **Built-in defaults**, an exact bundled document uses its preset name, and read or parse errors are **Built-in fallback**.
+A missing file uses Pi's native footer, an exact bundled document uses its preset name, and read or parse errors are **Built-in fallback**.
 Reload from disk reads only after the explicit action, validates and previews the current external state from the existing runtime snapshot, and asks for separate confirmation before changing the active session.
-A deleted document is a valid previewable transition to built-in defaults and creates no file.
+A deleted document is a valid previewable transition to Pi's native footer and creates no file.
 An unchanged document is a no-op, while read or parse failure, cancellation, disposal, external changes after preview, session replacement, shutdown, or runtime apply failure preserves the prior effective footer and every file byte.
 Reload re-reads immediately after confirmation and rejects a different external snapshot; it does not claim cross-process locking or continuing synchronization with later edits.
-Restore is disabled when no settings document exists or the exact built-in document is already saved.
-For a custom or invalid document, Restore previews the result and warns that the complete document, including custom settings, unknown fields, and comments, will be replaced before asking for confirmation. The previous bytes are preserved first, including invalid content on an explicit recovery path.
+**Restore built-in…** remains in the main menu and is disabled only when no settings document exists.
+A saved built-in Starship example is not Pi's native footer and can be restored.
+Restore previews Pi's native footer and asks for confirmation before archiving the exact document bytes in History and removing the active settings document, including custom settings, unknown fields, and comments.
+Invalid content is preserved through the explicit recovery path.
 
 ### Named profiles
 
@@ -94,7 +114,7 @@ The native Pi editor has no public abort method; session cancellation removes th
 ### Recovery history
 
 Managed active-file replacements preserve the previous document in `<getAgentDir()>/pi-starship/history/<timestamp>-<random-id>.toml` before writing the replacement.
-Editor, preset, profile, restore, and Gist application use this policy.
+Editor, configuration-chat save, preset, profile, restore, and Gist application use this policy.
 A missing file or a byte-identical no-op creates no recovery copy.
 Backup failure blocks replacement; runtime-application failure attempts guarded disk/runtime restoration and retains the backup.
 A recovery copy can therefore come from an unsuccessful application attempt; it is not proof that a candidate was applied.
@@ -119,24 +139,45 @@ A stale cooperative mutation lock is never removed automatically; after confirmi
 ### 🎛️ Presets
 
 Choose **Presets** from `/starship` to browse complete Pi-native starting points.
-The catalog adapts all styles listed by `starship preset --list` in Starship 1.26.0, plus a Pi-specific Minimal option.
-Colors, separators, typography, and layout follow the named Starship preset; modules are deliberately selected for Pi's model, thinking, workspace, Git, activity, context, and time snapshots.
+The catalog combines Starship-inspired presets with Lualine, Tmux, Powerlevel10k, and Oh My Posh statusline adaptations, plus a Pi-specific Minimal option.
+Colors, separators, typography, and layout follow the named upstream design; modules are deliberately selected for Pi's model, thinking, workspace, Git, activity, context, and time snapshots.
 
 | Preset | Adapted visual treatment | Font requirement |
 | --- | --- | --- |
 | **Minimal** | Compact Pi essentials | Standard Unicode |
 | **Bracketed Segments** | Balanced Pi and Git information in brackets | Standard Unicode |
 | **Catppuccin Powerline** | Connected Catppuccin Mocha blocks; other Catppuccin palettes remain in the document for customization | Nerd Font |
-| **Gruvbox Rainbow** | Warm Gruvbox connected segments | Nerd Font |
+| **Catppuccin Tmux** | Single-row Mocha statusline with accent labels and dark rounded values | Nerd Font |
+| **Dracula Tmux** | Full-width dark rail with vivid rectangular blocks | Standard Unicode |
+| **Gruvbox Rainbow** | Warm connected segments above a separate activity and usage row | Nerd Font |
 | **Jetpack** | Airy geometric activity/context and workspace columns joined by fill | Standard Unicode |
+| **Lualine Bubbles** | Violet Pi badge, gray workspace, and separate session pills | Nerd Font |
+| **Lualine Eviline** | Flat dark statusline with colored text and blue edge bars | Standard Unicode |
+| **Lualine Slanted Gaps** | Light statusline with opposing diagonal segments | Nerd Font |
 | **Nerd Font Symbols** | Balanced default layout with icon-rich symbols | Nerd Font |
 | **No Empty Icons** | Conditional text labels that cannot appear without their values | Standard Unicode |
 | **No Nerd Font** | Portable Unicode symbols without private-use glyphs | Standard Unicode |
-| **No Runtime Versions** | Presence indicators without model or thinking details | Standard Unicode |
-| **Pastel Powerline** | Connected magenta, coral, orange, blue, teal, and navy blocks | Nerd Font |
+| **Session Indicators** | Hide model names, thinking levels, and activity details | Standard Unicode |
+| **Oh My Posh Atomic** | Two-row frame with a warm chain and cool usage pills | Nerd Font |
+| **Pastel Powerline** | Connected magenta, coral, peach, blue, teal, and navy blocks | Nerd Font |
 | **Plain Text Symbols** | Plain words replace pictograms | Standard Unicode |
-| **Pure Preset** | Clean two-line workspace and session context | Standard Unicode |
-| **Tokyo Night** | Connected cool blue Tokyo Night blocks | Nerd Font |
+| **Powerlevel10k Lean** | Background-free workspace row above Pi session details | Standard Unicode |
+| **Pure** | Clean two-line workspace and session context | Standard Unicode |
+| **Tokyo Night** | Shaded lead-in and rounded blue-to-navy connected blocks | Nerd Font |
+
+Session Indicators retains the `no-runtime-versions` ID, and Pure retains `pure-preset`.
+Pastel Powerline, Gruvbox Rainbow, and Tokyo Night retain their preset IDs with refreshed layouts.
+Existing active documents and profiles remain unchanged until an explicit application; an older copy can appear as **Custom configuration** because recognition compares exact document bytes.
+
+These three refreshed designs and the seven Lualine, Tmux, Lean, and Atomic adaptations shorten model names and retain up to 22 model-label grapheme clusters, 18 branch-label graphemes, and two trailing directory components, subject to native directory contraction.
+They show context from 0% when available and place at most two public extension statuses on a separate conditional line.
+Eviline changes context color at 60% and 80%; the other nine retain fixed palette colors instead of the default context warning colors.
+
+The adaptations replace editor mode, filename, cursor progress, shell runtimes, CPU, weather, and cloud fields with Pi identity, workspace, model, thinking, activity, token totals, context, or time.
+Eviline uses thinking-level styles instead of Vim modes; Dracula uses rectangular segments; Lean wraps rather than hiding overlapping right content; Atomic uses real activity instead of command duration and keeps a fixed Git background.
+Catppuccin Tmux keeps workspace details on the left and session details on the right of one logical row, so its default layout does not stack the rounded pills. Narrow terminals still wrap; public extension statuses retain their separate conditional line.
+The light Slanted Gaps palette is intentional. Nerd Font glyph joins, terminal font metrics, and visual contrast still need review in the user's terminal.
+These are visual adaptations, not compatibility with the upstream runtimes or their complete configuration formats; [NOTICES.md](../../../NOTICES.md) lists sources and licenses.
 
 Moving through the preset picker temporarily renders the selected preset in the footer without writing settings or starting collectors.
 Press Enter to confirm replacement, press `e` to edit the selected complete TOML document before preview and confirmation, or use the displayed `s` save-as-profile action without applying.
@@ -151,7 +192,7 @@ Use **Restore built-in…** for deterministic recovery.
 
 The bundled presets use only pi-starship's local Pi and Git snapshot modules.
 They do not enable the GitHub PR query, cloud/deployment readers, or optional command-backed workspace collectors.
-They are Pi-native adaptations of the color and format treatments emitted by Starship 1.26.0; they do not copy Starship's module selections because Pi exposes different runtime information.
+They adapt upstream colors and layouts to Pi's runtime information; they do not execute or load Starship, Lualine, Tmux, Powerlevel10k, or Oh My Posh configurations.
 There is no `/starship preset` textual route and no remote preset download.
 
 ### 📝 Example
@@ -245,18 +286,7 @@ Module-specific options are catalog-owned and type-checked; unknown options warn
 [Version formats](#version-formats) support raw and numeric component variables.
 Detection arrays inspect one bounded listing of the current directory; replacement and fallback rules are [module-specific](modules.md#reachability-and-collection-rules).
 Language and Kubernetes file detectors support leading `!` rejection rules; [environment detectors](modules.md#environment-detection-and-messages) have separate presence rules.
-`[extension_status].icons` accepts arbitrary exact Pi status keys and explicit colon namespace wildcards such as `foo:*`; `fallback` controls unmatched statuses.
-Icon matching uses the exact key, the longest `:*` wildcard, a leading status emoji, then `fallback`/`🔌`.
-An empty configured icon suppresses only the icon.
-`foo:*` matches `foo:server` but not `foo`, `foobar`, or `foo/server`.
-`[extension_status].styles` applies a Starship style to each complete status (icon and text) by exact raw key, then longest `:*` wildcard, then optional `fallback`; unmatched statuses inherit the module's `style`.
-Separators retain the module style. An explicit `none` style removes the inherited module style for that status.
-
-Pi does not expose status ownership, so exact raw keys are the reliable third-party contract.
-pi-starship does not inspect installed packages, infer aliases, assign known-extension icons, or bridge compatibility keys.
-Extension authors may use `<extension-id>` or `<extension-id>:<stable-slot>` for interoperability, but pi-starship does not require it.
-
-**Icon migration:** configurations that relied on package-ID aliases, built-in known-extension icons, or compatibility mappings must use an exact raw status key, an explicit namespace wildcard, a leading emoji in the status value, or `fallback`.
+See [individual extension statuses](#individual-extension-statuses) for exact-key placement, aggregate selection, and `[extension_status]` icon/style matching.
 
 ## Configuration schema and validation
 
@@ -266,7 +296,7 @@ A settings document is one TOML table with these accepted root keys:
 
 | Key | Type | Behavior |
 | --- | --- | --- |
-| `format` | string | Root layout whose variables are module names or `$all`. |
+| `format` | string | Root layout whose variables are module names, `$all`, or exact `${extension_status.<raw-key>}` references. |
 | `palette` | string | Selects one exact table name from `[palettes.<name>]`. |
 | `palettes` | table of tables | Defines direct color names used by style expressions. |
 | `<module>` | table | Configures one module listed in [the complete module catalog](module-catalog.md). |
@@ -387,7 +417,7 @@ See [Git status behavior](modules.md#git-display-controls-and-status-templates) 
 
 | Failure | Result |
 | --- | --- |
-| Missing file | Use built-in defaults without creating a file or directory. |
+| Missing file | Use Pi's native footer without creating a file or directory. |
 | Read failure | Use built-in defaults and report an error diagnostic. |
 | TOML syntax failure | Preserve the raw document, use built-in defaults, and report an error diagnostic. |
 | Unknown root, module, option, or display field | Warn, ignore that field, and keep processing the document. |
@@ -415,10 +445,88 @@ Unknown fields and comments remain in the settings document even though they are
 - Styled groups: `[format string](style string)`.
 - Conditional groups: `(format string)` render only when a nested variable has a non-empty value.
 - Nested groups are supported.
-- `$all` expands enabled modules in the default order and omits modules already referenced explicitly.
+- `$all` expands enabled modules in the default order and omits modules already referenced explicitly; individual extension-status references exclude only their selected keys, not the aggregate module.
 
 Module formats can use `$style` in a style expression.
 Module output keeps its own style when embedded in an outer styled group.
+
+### Individual extension statuses
+
+Use `${extension_status.<raw-key>}` in the root `format` to place one exact key from Pi's public status map.
+Keep the braces and a non-empty suffix; the complete suffix is the raw key, including case, dots, colons, or slashes.
+These references are not module-local variables or style variables, and root references do not support wildcard matching or per-status configuration tables.
+A `*` in a reference is literal raw-key text, not a wildcard.
+Invalid references produce configuration diagnostics; a valid reference to an absent key renders empty without a warning.
+Keys that cannot fit the existing braced-variable grammar remain available through `$extension_status`.
+
+This example places `usage` beside Provider/Model, remaining statuses on an optional line, and `sync` on the final optional line:
+
+```toml
+format = """
+$provider$model( ${extension_status.usage})
+$directory$git_branch$git_status(
+$extension_status)(
+${extension_status.sync})"""
+
+[extension_status.styles]
+usage = "bold cyan"
+sync = "yellow"
+lsp = "green"
+```
+
+All explicit status keys are collected from the complete root format, including nested conditional and styled groups, before rendering.
+Every `$extension_status` excludes those keys regardless of their position or whether their containing group is visible.
+When `$all` reaches `extension_status`, it uses the same remaining-status group.
+An individual reference does not remove that aggregate module from `$all`; an explicit `$extension_status` does.
+Repeated individual or aggregate references render at every written occurrence; they do not consume statuses or share an allowance.
+
+Empty or whitespace-only values, including values left empty after terminal-control removal, and pi-starship's own `starship` key are filtered before selection and limiting.
+Statuses whose formatted content is empty, such as a prefix-only value with its icon suppressed, are also omitted before the limit and module format are applied.
+Each expansion selects its requested key or the remaining group in public-map order, then applies `[extension_status].max_statuses` independently.
+The default limit is `5`, with an accepted range of `0` through `100`.
+An individual reference selects at most one status and does not use the aggregate's allowance; its position in the original map does not prevent selection.
+`max_statuses = 0` or `[extension_status].disabled = true` hides all individual and aggregate expansions.
+
+Every non-empty expansion reuses `[extension_status].format`, `symbol`, `style`, `separator`, `icons`, `styles`, and the selected palette.
+For an individual reference, `$statuses` contains that one formatted status and `$count` is `1`.
+For the aggregate, `$statuses` joins the selected statuses and `$count` is their number after exclusion and limiting.
+An expansion with no visible status is empty before its module format runs, so static labels, symbols, counts, and separators do not remain.
+Put associated whitespace or a newline inside a conditional group, as above, to hide it with the expansion; literals outside the group remain.
+
+Both expansion forms use the same raw-key icon and style maps.
+Quote dotted raw keys in TOML maps: an unquoted `example.worker` defines a nested table rather than one exact key.
+For a hypothetical publisher that emits `example.worker`, use `${extension_status.example.worker}` for placement and quote the key in both maps:
+
+```toml
+[extension_status.icons]
+"example.worker" = "◆"
+"foo:*" = "🧪"
+fallback = "•"
+
+[extension_status.styles]
+"example.worker" = "bold green"
+"foo:*" = "bold yellow"
+"foo:error" = "bold red"
+fallback = "dimmed white"
+```
+
+Icon matching uses the exact raw key, the longest `:*` namespace wildcard, a leading status emoji, then configured `fallback` or `🔌`.
+An empty configured icon suppresses only the icon.
+`foo:*` matches `foo:server` but not `foo`, `foobar`, `foo/server`, or `foo.server`.
+There is no `.*` wildcard; use quoted exact dotted keys.
+`styles` applies a Starship style to each complete status (icon and text) by exact raw key, then longest `:*` wildcard, then optional `fallback`.
+Unmatched statuses inherit the module's `style`; explicit `none` removes that inherited style for the status.
+Separators retain the module style, and a raw key keeps the same configured icon/style rules in both forms.
+
+Pi does not expose status ownership, so exact raw keys are the reliable third-party contract.
+pi-starship does not normalize, split, or rewrite keys, convert `:` to `.`, inspect installed packages, infer aliases, assign known-extension icons, or bridge compatibility keys.
+Repository-owned publishers currently use only bare aggregate keys; `pi-lsp` publishes only `lsp`, not per-language statuses.
+Authors may use `<extension-id>` for one aggregate status or `<extension-id>.<stable-slot>` for independent channels, but pi-starship neither requires this convention nor creates channels from references.
+Status values and configured display text are sanitized at the display boundary before text transforms or layout; raw keys retain their identity for matching.
+
+**Icon migration:** configurations that relied on package-ID aliases, built-in known-extension icons, or compatibility mappings must use an exact raw status key, an explicit `:*` namespace wildcard, a leading emoji in the status value, or `fallback`.
+Existing settings, profiles, presets, and history are not rewritten automatically.
+Before downgrading to a release without individual references, remove those references or restore an earlier TOML document.
 
 ## 🎨 Styles and palettes
 
@@ -613,6 +721,6 @@ Choose one migration:
 
 1. Replace old aliases with direct styles such as `cyan bold`, `bold bright-yellow`, or `fg:#e3e5e5 bg:#769ff0`.
 2. Define every needed alias under your own `[palettes.<name>]` table and explicitly select it with `palette = "<name>"`.
-3. Use **Restore built-in…** from `/starship` to review and replace the complete document with the new plain nine-module configuration.
+3. Use **Restore built-in…** from `/starship` to archive the complete document in History, remove the active settings file, and return to Pi's native footer.
 
 There is no hidden compatibility overlay or automatic migration.

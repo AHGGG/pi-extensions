@@ -3,21 +3,14 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRuntimeBuilder } from "../../../scripts/runtime-builder.mjs";
+import { daemonName, embeddedAlias, embeddedDirectory, stageDaemon, validateDaemon } from "./embedded-daemon.mjs";
 
 const forbiddenEagerInputs = [
-  "src/sync/continuous-sync.ts",
-  "src/sync/continuous-record.ts",
-  "src/sync/continuous-lease.ts",
-  "src/sync/continuous-watch.ts",
-  "src/sync/agent-runner.ts",
-  "src/sync/agent-plan.ts",
-  "src/sync/agent-candidate.ts",
-  "src/sync/agent-store.ts",
+  "src/commands/command-handler.ts",
+  "src/commands/command-execution.ts",
   "src/sync/setup-switch.ts",
   "src/sync/sync-operations.ts",
-  "src/sync/sync-queries.ts",
   "src/sync/sync-inspection.ts",
-  "src/sync/sync-mutations.ts",
   "src/ui/manager-ui.ts",
   "src/ui/setup/setup-wizard.ts",
   "src/ui/setup/setup-switcher.ts",
@@ -27,9 +20,6 @@ const forbiddenEagerInputs = [
   "src/ui/manager-result-dispatcher.ts",
   "src/ui/file-selection.ts",
   "src/ui/remote-selection-ui.ts",
-  "src/backends/s3/s3-backend.ts",
-  "src/backends/webdav/webdav-backend.ts",
-  "src/backends/git/git-backend.ts",
 ];
 
 export const { buildRuntime, validateEagerGraph, validateGeneratedFiles, publishRuntime } = createRuntimeBuilder({
@@ -40,8 +30,24 @@ export const { buildRuntime, validateEagerGraph, validateGeneratedFiles, publish
     "// @ts-nocheck -- generated JavaScript uses a .ts extension for Pi's Jiti loader.",
   ].join("\n"),
   forbiddenEagerInputs,
-  forbiddenEagerExternals: ["@narumitw/pi-tui-kit", "fast-xml-parser"],
+  forbiddenEagerExternals: [
+    "@narumitw/pi-tui-kit",
+    "fast-xml-parser",
+    `${embeddedAlias}/engine/backends`,
+    `${embeddedAlias}/engine/sync/agent-runner`,
+    `${embeddedAlias}/engine/sync/agent-plan`,
+    `${embeddedAlias}/engine/sync/agent-store`,
+    `${embeddedAlias}/engine/sync/continuous-sync`,
+    `${embeddedAlias}/engine/sync/sync-operations`,
+    `${embeddedAlias}/engine/snapshot/snapshot`,
+    `${embeddedAlias}/engine/snapshot/snapshot-codec`,
+    `${embeddedAlias}/engine/snapshot/snapshot-transaction`,
+  ],
   includeDynamicExternals: true,
+  alias: { [daemonName]: embeddedAlias },
+  additionalRuntimeDirectory: embeddedDirectory,
+  stageFiles: stageDaemon,
+  validateFiles: validateDaemon,
   validateGraph({ allInputs }) {
     for (const input of forbiddenEagerInputs) {
       if (!allInputs.has(`/${input}`))

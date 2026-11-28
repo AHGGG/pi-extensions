@@ -299,7 +299,7 @@ npm test
 npm run package:pack -- codex-compact
 ```
 
-See the bundled [implementation reference](./docs/implementation.md) and repository [Codex mechanism notes](https://github.com/narumiruna/pi-extensions/blob/main/docs/implementation-notes/codex-compaction-mechanism.md).
+See the bundled [implementation reference](./docs/implementation.md) and repository [Codex mechanism notes](./docs/codex-compaction-mechanism.md).
 
 ## Package layout
 

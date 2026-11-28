@@ -85,6 +85,7 @@ export async function showTemplateEditor(
   ownership: TemplateEditorOwnership,
 ): Promise<string | undefined> {
   const result = await runCustomInteraction<string | undefined>(ctx, {
+    blocked: { kind: "question", message: "Edit Notes template" },
     signal: ownership.signal,
     isCurrent: ownership.isCurrent,
     create: ({ tui, theme, keybindings, complete }) =>
@@ -278,6 +279,7 @@ class TemplateEditor implements Component, Focusable {
     }
     if (this.pasteTailTimer) clearTimeout(this.pasteTailTimer);
     this.pasteTailTimer = setTimeout(() => this.flushPendingPasteInputs(), PASTE_TAIL_GUARD_MS);
+    this.pasteTailTimer.unref?.();
   }
 
   private flushPendingPasteInputs(): void {

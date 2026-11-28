@@ -25,7 +25,7 @@ async function configured(run: () => Promise<void>) {
   });
 }
 
-test("ordinary main exposes transfers, inspection and management actions and advisory status/help without writes or routing", async () => {
+test("ordinary main exposes transfers, inspection and management actions with compact status without writes or routing", async () => {
   await configured(async () => {
     const before = readFileSync(localConfigPath());
     const manager = await describeManagerState();
@@ -44,10 +44,12 @@ test("ordinary main exposes transfers, inspection and management actions and adv
     await showSyncManager(context.ctx, async () => {
       routed = true;
     });
-    assert.deepEqual(choices, [...MAIN_MENU_ACTIONS]);
+    assert.deepEqual(choices, [...MAIN_MENU_ACTIONS, "Done"]);
+    assert.ok(choices.includes("View differences"));
+    assert.ok(!choices.includes("Check remote status"));
+    assert.ok(!choices.includes("Diagnostics"));
     assert.match(title, /Remote status: Not checked/u);
-    assert.match(title, /Help: \/sync help/u);
-    assert.match(title, /\/sync status.*\/sync diff/u);
+    assert.doesNotMatch(title, /CURRENT STATE|ACTIONS ·|Scheduler|Accounting/u);
     assert.equal(routed, false);
     assert.deepEqual(readFileSync(localConfigPath()), before);
   });
@@ -55,12 +57,10 @@ test("ordinary main exposes transfers, inspection and management actions and adv
 
 for (const [label, expected] of [
   ["Sync now", "sync"],
-  ["Pull from remote…", "pull"],
-  ["Push to remote…", "push"],
+  ["Pull from remote", "pull"],
+  ["Push to remote", "push"],
   ["View differences", "diff"],
-  ["Check remote status", "status"],
   ["History", "history"],
-  ["Diagnostics", "doctor"],
 ]) {
   test(`main ${label} dispatches ${expected} with owned cancellation and no force flags`, async () => {
     await configured(async () => {
@@ -83,45 +83,11 @@ for (const [label, expected] of [
   });
 }
 
-for (const outcome of ["cancel", "setup-change", "shutdown"] as const) {
-  test(`Diagnostics review ${outcome} does not run backend probes`, async () => {
-    await configured(async () => {
-      const owner = new AbortController();
-      const choices = ["Diagnostics", undefined];
-      let review = "";
-      const context = createMockContext({
-        mode: "rpc",
-        select: async () => choices.shift(),
-        confirm: async (_title: string, body: string) => {
-          review = body;
-          if (outcome === "setup-change")
-            await updateLocalConfig((settings) => ({ ...settings, skipSecretScan: true }));
-          if (outcome === "shutdown") owner.abort();
-          return outcome !== "cancel";
-        },
-      });
-      const routes: string[] = [];
-      await showSyncManager(
-        context.ctx,
-        async (route) => {
-          routes.push(route);
-        },
-        owner.signal,
-      );
-      assert.deepEqual(routes, []);
-      assert.match(review, /Setup: home/);
-      assert.match(review, /WebDAV probes conditional writes/);
-      if (outcome === "setup-change")
-        assert.ok(
-          context.notifications.some((entry) => /Setup changed during diagnostics review/u.test(entry.message)),
-        );
-      else assert.deepEqual(context.notifications, []);
-    });
-  });
-}
-
 const operationStates: OperationAvailability[] = [
-  { kind: "live", lock: { id: "live", pid: process.pid, command: "push", startedAt: new Date().toISOString() } },
+  {
+    kind: "live",
+    lock: { id: "live", pid: process.pid, command: "long-running-sync-command", startedAt: new Date().toISOString() },
+  },
   { kind: "busy", metadata: "missing" },
   { kind: "recoverable-stale", lock: { id: "old", pid: 1, command: "push", startedAt: "2000-01-01" } },
   { kind: "recoverable-unreadable" },
@@ -131,13 +97,16 @@ for (const operation of operationStates) {
   test(`main ${operation.kind} hides transfer and settings actions`, async () => {
     await configured(async () => {
       const manager = await describeManagerState(undefined, undefined, async () => operation);
-      for (const action of ["Sync now", "Pull from remote…", "Push to remote…", "Settings", "Diagnostics"])
+      for (const action of ["Sync now", "Pull from remote", "Push to remote", "Settings", "Diagnostics"])
         assert.equal(manager.actions.includes(action), false, action);
       assert.equal(
         manager.actions[0],
         operation.kind.startsWith("recoverable") ? "Restore sync access… (recommended)" : "Refresh operation status",
       );
       assert.ok(manager.actions.includes("History"));
+      if (operation.kind === "live") {
+        assert.ok(manager.title.startsWith(`Manage sync\nRunning: long-running-sy… (pid ${process.pid}).`));
+      }
     });
   });
 }
@@ -154,7 +123,7 @@ test("unresolved group review is conditional and does not replace content-list r
   });
 });
 
-test("empty content retains Settings, History and Diagnostics without transfer shortcuts", async () => {
+test("empty content retains Settings and History without transfer shortcuts", async () => {
   await configured(async () => {
     await updateLocalConfig((settings) => {
       const home = settings.syncSetups.home;
@@ -167,7 +136,7 @@ test("empty content retains Settings, History and Diagnostics without transfer s
         },
       };
     });
-    assert.deepEqual((await describeManagerState()).actions, ["Settings", "History", "Diagnostics"]);
+    assert.deepEqual((await describeManagerState()).actions, ["Settings", "History"]);
   });
 });
 
@@ -175,7 +144,7 @@ for (const row of ["Storage location", "Manage sync setups", "Manage storage con
   test(`Settings ${row} returns to the setup-bound screen on cancellation`, async () => {
     await configured(async () => {
       const before = readFileSync(localConfigPath());
-      const choices = ["All settings (search)", row, undefined, undefined, undefined];
+      const choices = [row, undefined, undefined, undefined];
       const titles: string[] = [];
       const context = createMockContext({
         mode: "tui",
@@ -187,7 +156,7 @@ for (const row of ["Storage location", "Manage sync setups", "Manage storage con
         input: async () => undefined,
       });
       await showSyncSettings(context.ctx, async () => undefined);
-      assert.equal(titles.filter((title) => title.includes("Pi Sync Settings ·")).length, 2);
+      assert.equal(titles.filter((title) => title.split("\n").includes("Pi Sync Settings")).length, 2);
       assert.deepEqual(readFileSync(localConfigPath()), before);
       assert.deepEqual(context.notifications, []);
     });
@@ -211,7 +180,6 @@ for (const mode of ["tui", "rpc"] as const) {
         }));
         const choices = [
           "Settings",
-          ...(mode === "tui" ? ["All settings (search)"] : []),
           "Manage sync setups",
           "work",
           "Make current…",
@@ -249,7 +217,7 @@ for (const mode of ["tui", "rpc"] as const) {
                 const choice = choices.shift();
                 if (!choice) tui.press("ctrl+c");
                 else {
-                  if (title.startsWith("Pi Sync Settings ·")) tui.send(`\u001b[200~${choice}\u001b[201~`);
+                  if (title === "Pi Sync Settings") tui.send(`\u001b[200~${choice}\u001b[201~`);
                   else {
                     for (let index = 0; index < 20; index++) {
                       if (tui.render().some((line) => line.includes(`→ ${choice}`))) break;
@@ -293,13 +261,13 @@ for (const mode of ["tui", "rpc"] as const) {
           JSON.stringify({ titles, notifications: context.notifications }),
         );
         assert.equal(
-          titles.filter((title) => title.split("\n").includes("Manage sync")).length,
+          titles.filter((title) => title.startsWith(mode === "tui" ? "Manage sync · home" : "Manage sync\n")).length,
           1,
           JSON.stringify({ titles, notifications: context.notifications }),
         );
         assert.equal(
           titles.length,
-          (outcome === "applied" ? 4 : 5) + (mode === "tui" ? 1 : 0),
+          outcome === "applied" ? 4 : 5,
           JSON.stringify({ titles, notifications: context.notifications }),
         );
         assert.equal((await loadConfig()).setupName, "work");
@@ -313,7 +281,6 @@ for (const row of ["Storage location", "Manage sync setups", "Manage storage con
     await configured(async () => {
       const frames: string[] = [];
       let visits = 0;
-      let entered = false;
       let inputs = 0;
       const context = createMockContext({
         mode: "tui",
@@ -363,13 +330,6 @@ for (const row of ["Storage location", "Manage sync setups", "Manage storage con
           await tui.waitForOpen();
           const frame = tui.render().join("\n");
           if (frame.split("\n").includes("Pi Sync Settings")) {
-            if (entered) tui.send("q");
-            else {
-              entered = true;
-              for (let index = 0; index < 4; index++) tui.send("j");
-              tui.send("x");
-            }
-          } else if (frame.includes("Pi Sync Settings")) {
             visits++;
             if (visits === 1) tui.send(`\u001b[200~${row}\u001b[201~`);
             frames.push(tui.render().join("\n"));
@@ -413,8 +373,7 @@ test("Settings closes after management switches the active setup instead of edit
       mode: "tui",
       hasUI: true,
       select: async (title: string) => {
-        if (title.split("\n").includes("Pi Sync Settings")) return "All settings (search)";
-        if (title.includes("Pi Sync Settings ·")) {
+        if (title.split("\n").includes("Pi Sync Settings")) {
           screens++;
           return "Manage sync setups";
         }
@@ -450,11 +409,7 @@ for (const reason of ["Session replaced", "Shutdown", "Disposal"]) {
       };
       const running = showSyncSettings(context.ctx, async () => undefined, owner.signal);
       await tui.waitForOpen();
-      tui.press("tui.select.down");
-      tui.press("tui.select.down");
-      tui.press("tui.select.confirm");
-      await tui.waitForPending();
-      await tui.waitForOpen();
+      tui.send("\u001b[200~Storage location\u001b[201~");
       tui.press("tui.select.confirm");
       await inputStarted;
       if (reason === "Disposal") tui.dispose();
@@ -468,7 +423,7 @@ for (const reason of ["Session replaced", "Shutdown", "Disposal"]) {
   });
 }
 
-test("All settings preserves a searched row and new value after save with remapped keys", async () => {
+test("Settings preserves a searched row and new value after save with remapped keys", async () => {
   await configured(async () => {
     const tui = createTuiHarness({
       width: 48,
@@ -498,10 +453,6 @@ test("All settings preserves a searched row and new value after save with remapp
     const context = createMockContext({ mode: "tui", hasUI: true, custom: tui.custom });
     const running = showSyncSettings(context.ctx, async () => undefined);
     await tui.waitForOpen();
-    for (let index = 0; index < 4; index++) tui.send("j");
-    tui.send("x");
-    await tui.waitForPending();
-    await tui.waitForOpen();
     tui.send("\u001b[200~Show sync status\u001b[201~");
     tui.send("x");
     await tui.waitForPending();
@@ -510,9 +461,6 @@ test("All settings preserves a searched row and new value after save with remapp
     assert.match(frame, /Show sync status.*Off/u);
     assert.doesNotMatch(frame, /Included content|Automatic sync/u);
     assert.equal((await loadConfig()).showStatus, false);
-    tui.send("q");
-    await tui.waitForPending();
-    await tui.waitForOpen();
     tui.send("q");
     await running;
     tui.dispose();
@@ -526,8 +474,7 @@ test("Settings closes when management removes its owning setup", async () => {
       mode: "tui",
       hasUI: true,
       select: async (title: string) => {
-        if (title.split("\n").includes("Pi Sync Settings")) return "All settings (search)";
-        if (title.includes("Pi Sync Settings ·")) {
+        if (title.split("\n").includes("Pi Sync Settings")) {
           screens++;
           return "Manage sync setups";
         }
@@ -553,9 +500,10 @@ test("History cancellation cannot interrupt a rollback after its commit boundary
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
+    let operationRoute: string | undefined;
     let operationSignal: AbortSignal | undefined;
     const running = showSyncManager(context.ctx, async (route, signal, onCommit) => {
-      assert.equal(route, "history");
+      operationRoute = route;
       operationSignal = signal;
       onCommit?.();
       started();
@@ -564,9 +512,10 @@ test("History cancellation cannot interrupt a rollback after its commit boundary
     });
     try {
       await tui.waitForOpen();
-      for (let index = 0; index < 6; index++) tui.press("tui.select.down");
+      tui.press("end");
       tui.press("tui.select.confirm");
       await committed;
+      assert.equal(operationRoute, "history");
       await tui.waitForOpen();
       tui.press("ctrl+c");
       assert.equal(operationSignal?.aborted, false);

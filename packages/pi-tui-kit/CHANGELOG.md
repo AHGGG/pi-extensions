@@ -1,5 +1,86 @@
 # @narumitw/pi-tui-kit
 
+## 0.73.0
+
+### Minor Changes
+
+- 3cbbbc5: Resize `FloatingFrame` from all four edges and corners in Pi fullscreen mode. Drag the title text to move the window and the top border to resize it. The existing bottom-right grip and keyboard resize API remain supported.
+
+## 0.72.0
+
+### Minor Changes
+
+- 1d22c5f: Share a movable, resizable floating frame between BTW and Plan Mode. Plan Mode adds an optional live, read-only Floating Plan pane that leaves focus in the main editor until explicitly activated. BTW keeps its existing floating behavior.
+
+## 0.71.0
+
+### Minor Changes
+
+- 1cbb470: Add a lightweight `key-syntax` entrypoint for configured-key validation and `createFramedSettingsMouseRouter()` for routing mouse input to a framed native settings list.
+
+## 0.70.1
+
+### Patch Changes
+
+- df62c83: Fix duplicate option numbers in Plan mode questionnaires in TUI and RPC.
+  Recognize complete sequences that use `1.` or `1)`, even with leading spaces.
+  Keep the prefixes if removing them would leave a label with no visible text.
+  Show predefined option numbers apart from the answer text on the TUI review
+  page. Leave selected answers unchanged.
+
+## 0.70.0
+
+### Minor Changes
+
+- cf7b63d: Put editor widget names and short current count/state summaries in their divider lines. Remove duplicate body titles while retaining safety text, detail rows, privacy modes, and standalone RPC/tool output. In fullscreen Pi, click anywhere in a widget to collapse it to one named line, then click that line to restore the latest content. Preserve independent, session-local disclosure through updates without taking editor focus, changing domain data, or stopping background work. Existing owner controls provide keyboard restoration; regular-mode mouse input remains terminal-owned.
+  
+  The Kit minor release supplies the named widget state and publisher disclosure APIs. Changesets raises all adopting consumers' Kit dependency floors in the same Version PR. Publish and verify the exact Kit artifact before its consumers.
+
+## 0.69.1
+
+### Patch Changes
+
+- 4f79c28: Prevent exponential regular-expression backtracking when building search metadata for Markdown documents with long whitespace or list-marker prefixes.
+
+## 0.69.0
+
+### Minor Changes
+
+- 6c76ef1: Report inline Plan questions, Notes template editing, and Progress settings as waiting for user input on supported Pi hosts and terminals. Add optional consumer-owned blocked metadata to Kit custom interactions and questionnaires without marking loaders or changing RPC and print behavior. Settle host-disposed interactions and drain their work without interrupting native reset or restoring stale editor drafts.
+
+### Patch Changes
+
+- 54f2700: Preserve fullscreen viewport capture through custom list wrappers so default and configured paging keys reach the focused list. Keep native transcript search, unrelated overlays, free-text modes, paste, and hard cancellation unchanged. Filter Kit key hints according to each screen's capture policy.
+  
+  Update Recall and File Context to the current Kit dependency range. The selected consumer releases require the fixed Kit patch through Changesets dependency-floor updates.
+
+## 0.68.1
+
+### Patch Changes
+
+- 9d3e0d7: Prevent passive UI timers from keeping Node alive while preserving status expiry, settings reloads, paste handling, and cleanup.
+
+## 0.68.0
+
+### Minor Changes
+
+- a21d39b: Add opt-in editor status presentation helpers for stable snapshot publication, session-local view controls, and bounded whole-snapshot collections. Keep the existing EditorStatusWidget API unchanged.
+  
+  Retain visible Progress, Subagents, and Herdr widgets during updates. Add bounded summaries, manual view and item controls, and explicit one-shot compaction policies to Progress and Subagents without changing task state or persistent defaults. Preserve Progress completion retention and keep Herdr observation policies local. Keep tree navigation and manual context compaction separate from response-cycle tracking.
+
+### Patch Changes
+
+- f68aa54: Use Pi TUI's public terminal-sequence helper when checking selected-label visibility, including cursor markers. Remove the unused internal selection controller from the package output without changing public exports.
+- b062d21: Keep choice names, current markers, and settings values readable at narrow terminal widths with explicit truncation and full selected context. Add searchable-choice result counts, preserve browse names beside long status text, and allow compact browse search recovery without focusing a hidden input.
+
+## 0.67.0
+
+### Minor Changes
+
+- 57eeae7: Add the opt-in `createFullscreenHandoff()` resource and native test harness. Share terminal entry/exit drain, cancellation-safe restoration, keyboard-protocol recovery, owned overlay handling, and cleanup errors through public Pi TUI APIs. Keep ordinary Kit interactions unchanged.
+  
+  Use the resource in Starship's configuration chat and BTW's multi-screen workspace. Keep each extension's input policy, layouts, domain state, permissions, and persistence local. BTW now waits for native input drain before entry. Changesets raises both consumer floors to the Kit API release; dependent publication requires its exact registry artifact.
+
 ## 0.66.0
 
 ### Minor Changes

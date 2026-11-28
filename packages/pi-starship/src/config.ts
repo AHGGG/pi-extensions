@@ -19,6 +19,7 @@ import { type FormatNode, formatVariables, parseFormat, styleVariables } from ".
 import { type ColorPalette, isValidStyle, parseColor } from "./format/style.js";
 import { MODULE_DEFINITIONS, MODULE_NAMES, type ModuleName } from "./modules/catalog.js";
 import type { ModuleDisplayConfig, ModuleOptionSchema, ModuleOptionValue, ModuleStyleRule } from "./modules/types.js";
+import { extensionStatusKey } from "./root-references.js";
 
 export const CONFIG_FILE_NAME = "pi-starship.toml";
 export { MODULE_NAMES, type ModuleName } from "./modules/catalog.js";
@@ -115,6 +116,11 @@ export function settingsFilePath(agentDir: string): string {
   return join(agentDir, CONFIG_FILE_NAME);
 }
 
+/** No active Starship document: Pi owns the footer. Module defaults remain available for new drafts. */
+export function nativeFooterConfig(settingsPath: string): LoadedStarshipConfig {
+  return { config: cloneBuiltInConfig(), source: "built-in", settingsPath, diagnostics: [] };
+}
+
 export function loadStarshipConfig(settingsPath: string): LoadedStarshipConfig {
   let rawDocument: string;
   let snapshot: ConfigDocumentSnapshot;
@@ -125,12 +131,7 @@ export function loadStarshipConfig(settingsPath: string): LoadedStarshipConfig {
     rawDocument = rawBytes.toString("utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(settingsPath)) {
-      return {
-        config: cloneBuiltInConfig(),
-        source: "built-in",
-        settingsPath,
-        diagnostics: [],
-      };
+      return nativeFooterConfig(settingsPath);
     }
     return {
       config: cloneBuiltInConfig(),
@@ -641,7 +642,7 @@ function validateFormatVariables(
   diagnostics: ConfigDiagnostic[],
 ) {
   for (const variable of formatVariables(ast)) {
-    if (allowed.has(variable)) continue;
+    if (allowed.has(variable) || (path === "format" && extensionStatusKey(variable) !== undefined)) continue;
     diagnostics.push(
       diagnostic("warning", path, `Unknown variable ${JSON.stringify(variable)} in ${path} was ignored`),
     );

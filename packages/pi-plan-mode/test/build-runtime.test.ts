@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { DefaultResourceLoader, ExtensionRunner, SettingsManager } from "@earendil-works/pi-coding-agent";
+import {
+  DefaultResourceLoader,
+  ExtensionRunner,
+  type ExtensionUIContext,
+  initTheme,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { createRpcHarness } from "@narumitw/pi-tui-kit/testing";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { listFiles, registerRuntimeBuilderContract } from "../../../test/runtime-builder-contract.js";
 import { builtinTool, createMockContext, extensionTool } from "../../../test/support.js";
+import { createPlanPaneHost } from "./plan-pane-support.js";
 import { nativeTool } from "./tool-exposure-support.js";
 
 const { packageRoot, loadBuilder } = registerRuntimeBuilderContract({
@@ -21,7 +29,11 @@ const { packageRoot, loadBuilder } = registerRuntimeBuilderContract({
     "src/settings-menu.ts",
   ],
   forbiddenEagerExternals: ["@narumitw/pi-tui-kit"],
-  allowedEagerExternals: ["@narumitw/pi-tui-kit/editor-status-widget"],
+  allowedEagerExternals: [
+    "@narumitw/pi-tui-kit/editor-status-widget",
+    "@narumitw/pi-tui-kit/terminal-document",
+    "@narumitw/pi-tui-kit/terminal-text",
+  ],
 });
 
 test("generated interactive UI stays loadable with a lazy external questionnaire", async () => {
@@ -50,6 +62,14 @@ test("generated interactive UI stays loadable with a lazy external questionnaire
       kitImports.some((imported) => imported.kind === "dynamic-import"),
       "the questionnaire runner must remain a first-use import",
     );
+    const floatingChunks = Object.entries(metadata.outputs ?? {}).filter(([, chunk]) =>
+      chunk.imports?.some(({ path, external }) => path === "@narumitw/pi-tui-kit/floating-frame" && external),
+    );
+    assert.equal(floatingChunks.length, 1);
+    assert.match(floatingChunks[0]?.[0] ?? "", /\/chunks\/floating-plan-pane-[A-Z0-9]+\.ts$/u);
+    const eager = builder.validateEagerGraph(metadata);
+    assert.ok(![...eager.eagerInputs].some((path) => path.endsWith("src/floating-plan-pane.ts")));
+    assert.equal(eager.eagerOutputs.has(floatingChunks[0][0]), false);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -62,6 +82,7 @@ test("generated runtime is loadable by Pi's Jiti resource loader", async () => {
   const output = join(root, "dist");
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   let runner: ExtensionRunner | undefined;
+  let host: ReturnType<typeof createPlanPaneHost> | undefined;
   try {
     await builder.buildRuntime({ outputDirectory: output });
     await mkdir(agentDir, { recursive: true });
@@ -156,24 +177,75 @@ test("generated runtime is loadable by Pi's Jiti resource loader", async () => {
       "read",
       "mcp__docs__read",
     ]);
-    runner.setUIContext((mockContext.ctx as { ui: never }).ui, "tui");
+    initTheme("dark");
+    host = createPlanPaneHost();
+    const { ui } = mockContext.ctx as { ui: ExtensionUIContext };
+    const terminal = host;
+    runner.setUIContext(
+      {
+        ...ui,
+        setWidget: host.setWidget,
+        custom: (factory, options) =>
+          options?.overlay ? terminal.custom(factory, options) : ui.custom(factory, options),
+        onTerminalInput: (listener) => terminal.host.addInputListener(listener),
+      },
+      "tui",
+    );
     await command.handler("start", runner.createCommandContext());
+    assert.doesNotMatch(host.render().map(stripTerminalSequences).join("\n"), /│|No completed plan yet/u);
     const complete = runner.getToolDefinition("plan_mode_complete");
     assert.ok(complete);
     const signal = new AbortController().signal;
     await complete.execute(
       "complete-generated-plan",
-      { plan: "# Plan\n\nImplement the generated-runtime fix." },
+      { plan: "# Plan\n\nGenerated-runtime fix." },
       signal,
       undefined,
       runner.createToolContext("complete-generated-plan", signal),
     );
     await runner.emit({ type: "agent_settled", aborted: false });
+    assert.match(host.render().map(stripTerminalSequences).join("\n"), /│.*Generated-runtime fix/u);
+    const dividerColumn = () => stripTerminalSequences(host?.render()[0] ?? "").indexOf("│") + 1;
+    assert.equal(dividerColumn(), 50);
+    host.send("\u001b[<0;50;4M");
+    host.send("\u001b[<32;56;4M");
+    assert.equal(dividerColumn(), 56);
+    host.send("\u001b[<0;56;4m");
+    await runner.emit({ type: "session_shutdown", reason: "reload" });
+    const settingsPath = join(agentDir, "pi-plan-mode.json");
+    const saved = JSON.parse(await readFile(settingsPath, "utf8"));
+    assert.deepEqual(saved, { defaultPlanTools: ["read", "mcp__docs__read"], planPaneWidthRatio: 44 / 99 });
+
+    await writeFile(settingsPath, JSON.stringify({ ...saved, planPane: "floating" }));
+    await runner.emit({ type: "session_start", reason: "reload" });
+    await command.handler("start", runner.createCommandContext());
+    await complete.execute(
+      "complete-floating-plan",
+      { plan: "# Floating generated plan\n\nGenerated lazy preview." },
+      signal,
+      undefined,
+      runner.createToolContext("complete-floating-plan", signal),
+    );
+    await vi.waitFor(
+      () => assert.match(terminal.render().map(stripTerminalSequences).join("\n"), /Generated lazy preview/u),
+      { timeout: 1_000 },
+    );
+    const overlay = terminal.overlays.at(-1);
+    assert.ok(overlay);
+    assert.ok(overlay.getBounds());
+    assert.equal(terminal.host.getFocusedComponent(), terminal.editor);
+    terminal.send("\x1b[21~");
+    assert.equal(overlay.isFocused(), true);
+    terminal.send("\x03");
+    assert.equal(terminal.host.getFocusedComponent(), terminal.editor);
+    await runner.emit({ type: "session_shutdown", reason: "quit" });
+    assert.equal(terminal.closes, 1);
     assert.deepEqual(errors, []);
   } finally {
     try {
       await runner?.emit({ type: "session_shutdown", reason: "quit" });
     } finally {
+      host?.stop();
       if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
       await rm(root, { force: true, recursive: true });

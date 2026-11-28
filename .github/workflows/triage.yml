@@ -1,0 +1,39 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions: {}
+
+jobs:
+  triage:
+    name: triage
+    if: github.repository == 'narumiruna/pi-extensions'
+    permissions:
+      issues: write # Allow the triage action to update issues.
+    environment: pi-oauth
+    concurrency:
+      group: pi-oauth-auth-json
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Classify issue
+        id: triage
+        uses: narumiruna/pi-actions/triage@b77cbf5e755b85751c35113ce9cda09b077c500f
+        with:
+          auth-json: ${{ secrets.PI_AUTH_JSON }}
+          auth-output: ${{ runner.temp }}/pi-triage-auth/auth.json
+          provider: openai
+          model: gpt-6.1-sol
+          thinking: medium
+
+      - name: Persist refreshed credentials
+        if: always() && steps.triage.outcome != 'skipped'
+        uses: narumiruna/pi-actions/persist-auth@b77cbf5e755b85751c35113ce9cda09b077c500f
+        with:
+          auth-file: ${{ runner.temp }}/pi-triage-auth/auth.json
+          auth-json: ${{ secrets.PI_AUTH_JSON }}
+          token: ${{ secrets.PAT_TOKEN }}

@@ -4,9 +4,10 @@ import { captureContext } from "./context.js";
 import { EntryIndex } from "./entry-index.js";
 import { recordedLeaf } from "./identity.js";
 import type { ContextComposition, SkillView, Snapshot } from "./model.js";
-import { capture, displayText, readSessionName } from "./privacy.js";
+import { capture, readSessionName } from "./privacy.js";
 import { snapshot } from "./projection.js";
 import { mcpRegistrations } from "./resources.js";
+import { projectToolCatalog } from "./tool-catalog.js";
 
 export class SessionFeed {
   private dirty = true;
@@ -55,6 +56,7 @@ export class SessionFeed {
     const ctx = this.options.context();
     const manager = ctx.sessionManager;
     const tools = this.options.pi.getAllTools();
+    const active = this.options.pi.getActiveTools();
     // Public SDK method, omitted from the current ReadonlySessionManager type; readonly adapters may lack it.
     const counted = manager as typeof manager & { getEntryCount?: () => number };
     const count = typeof counted.getEntryCount === "function" ? counted.getEntryCount() : manager.getEntries().length;
@@ -62,17 +64,10 @@ export class SessionFeed {
       count,
       leaf: recordedLeaf(manager),
       name: readSessionName(manager),
-      active: this.options.pi.getActiveTools(),
       mcp: mcpRegistrations(this.options.pi),
       toolCount: tools.length,
-      tools: tools.slice(0, 256).map((tool) => ({
-        name: tool.name,
-        exposure: tool.exposure,
-        namespace: tool.namespace?.name,
-        description: displayText(tool.description).slice(0, 512),
-        schema: capture(tool.parameters, 2048),
-        source: capture(tool.sourceInfo, 2048),
-      })),
+      // Opaque catalog/group IDs also detect raw identity changes beyond the display budget.
+      tools: projectToolCatalog(tools, active),
     });
   }
   start(): void {
@@ -90,6 +85,7 @@ export class SessionFeed {
         this.changed(true);
       } // Context failures must not escape a timer callback.
     }, 1000);
+    this.poll.unref();
     this.options.signal.addEventListener("abort", this.close, { once: true });
   }
   changed(structural: boolean): void {
@@ -98,11 +94,13 @@ export class SessionFeed {
       this.dirty = true;
       this.indexed = undefined;
     }
-    if (!this.notification)
+    if (!this.notification) {
       this.notification = setTimeout(() => {
         this.notification = undefined;
         if (!this.options.signal.aborted) this.options.invalidate(++this.revision);
       }, 250);
+      this.notification.unref();
+    }
   }
   snapshot(): Snapshot {
     if (this.closed || this.options.signal.aborted) throw new Error("Inspector stopped");

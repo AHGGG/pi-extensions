@@ -243,10 +243,10 @@ test("real manager command forwards History dialog ownership through command exe
       try {
         const result = tui.custom(factory);
         await tui.waitForOpen();
-        if (tui.render().join("\n").split("\n").includes("Manage sync")) {
+        if (tui.render().includes("Manage sync · home")) {
           mainVisits++;
           if (mainVisits === 1) {
-            for (let index = 0; index < 6; index++) tui.press("tui.select.down");
+            tui.press("end");
             tui.press("tui.select.confirm");
           } else tui.press("ctrl+c");
         } else {
@@ -261,7 +261,7 @@ test("real manager command forwards History dialog ownership through command exe
     }) as ExtensionCommandContext["ui"]["custom"];
     const loaders = createSyncLoaders({
       loadSyncOperations: async () => ({
-        ...(await import("../src/sync/sync-operations.js")),
+        ...(await import("@narumitw/pi-sync-daemon/engine/sync/sync-operations")),
         history: async (routeCtx) => {
           await routeCtx.ui.select("History", ["snapshot"]);
         },

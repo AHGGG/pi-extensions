@@ -56,22 +56,21 @@ These extensions are part of my daily Pi setup:
 | Package | Use it for | Install |
 | --- | --- | --- |
 | [`pi-codex-compact`](./packages/pi-codex-compact) | Use OpenAI Codex Remote Compaction V2 to persist and replay bounded opaque checkpoints, with `/codex-compact` manual controls and safe Pi-native fallback. | `pi install npm:@narumitw/pi-codex-compact` |
-| [`pi-codex-imagegen`](./packages/pi-codex-imagegen) | Experiment with Codex image generation through `/imagegen` and an opt-in tool, without starting a Codex agent. | [Install from source](./packages/pi-codex-imagegen#-install) |
+| [`pi-codex-imagegen`](./packages/pi-codex-imagegen) | Generate images through `/codex-imagegen` and a default-enabled Codex tool, without starting a Codex agent. | `pi install npm:@narumitw/pi-codex-imagegen` |
 | [`pi-context-management`](./packages/pi-context-management) | Opt into experimental summary-free context rollover with bounded branch-history recall and branch-local notes. | `pi install npm:@narumitw/pi-context-management` |
-| [`pi-file-context`](./packages/pi-file-context) | Browse project files, preview text, select exact lines or Git diff hunks, and attach immutable snapshots with Git provenance to the next prompt. Open it with configurable `Ctrl+Shift+X` or `/file-context`. | `pi install npm:@narumitw/pi-file-context` |
+| [`pi-files`](./packages/pi-files) | Browse and attach exact file snapshots, and independently restrict native edits to selected targets through `/files`. | [Build and install locally](./packages/pi-files#-install); not yet published |
+| [`pi-illustrate`](./packages/pi-illustrate) | Preview static SVG and Mermaid diagrams through Kitty graphics, with appearance-aware resizing and optional model images. | [Install locally](./packages/pi-illustrate#-install); not yet published |
+| [`pi-inline`](./packages/pi-inline) | Style badges and preview local file citations and optional wikilinks in the terminal. | `pi install npm:@narumitw/pi-inline` |
 | [`pi-lsp`](./packages/pi-lsp) | Language-server diagnostics and code actions across JavaScript, TypeScript, Python, Rust, Go, Ruby, C/C++, JVM, .NET, Swift, shell, infrastructure formats, and more. | `pi install npm:@narumitw/pi-lsp` |
 | [`pi-plan-mode`](./packages/pi-plan-mode) | Codex-like, read-only `/plan` collaboration before implementation begins. | `pi install npm:@narumitw/pi-plan-mode` |
-| [`pi-subagents`](./packages/pi-subagents) | Start bounded background Pi jobs with authenticated main-agent messaging. | [Install from source](./packages/pi-subagents#-install) |
+| [`pi-subagents`](./packages/pi-subagents) | Start bounded background Pi jobs with authenticated main-agent messaging. | `pi install npm:@narumitw/pi-subagents` |
 
-### TypeSafe AI
-
-These TypeSafe AI integrations are experimental and may change as they are evaluated in real workflows.
+### Browser and research
 
 | Package | Use it for | Install |
 | --- | --- | --- |
-| [`pi-typesafe`](./packages/pi-typesafe) | Make typed Jev decisions with validated probabilities for yes-or-no, fixed-choice, and ordered-score questions. | `pi install npm:@narumitw/pi-typesafe` |
-| [`pi-typesafe-compact`](./packages/pi-typesafe-compact) | Use Jev to select older history before summarizing it with Pi's native compaction flow and active model. | `pi install npm:@narumitw/pi-typesafe-compact` |
-| [`pi-typesafe-search`](./packages/pi-typesafe-search) | Search workspace files with SQLite FTS5 and Jev semantic reranking, without embeddings or a vector database. | `pi install npm:@narumitw/pi-typesafe-search` |
+| [`pi-chrome-devtools`](./packages/pi-chrome-devtools) | Inspect tabs, navigate pages, evaluate JavaScript, and capture screenshots through Chrome DevTools Protocol. | `pi install npm:@narumitw/pi-chrome-devtools` |
+| [`pi-firecrawl`](./packages/pi-firecrawl) | Scrape pages, crawl websites, discover URLs, and search the web with Firecrawl. | `pi install npm:@narumitw/pi-firecrawl` |
 
 ### Task and workspace workflows
 
@@ -93,7 +92,6 @@ The deprecated combined `pi-workflow` package has no atomic Plan-to-Goal replace
 | --- | --- | --- |
 | [`pi-chat`](./packages/pi-chat) | Join ephemeral peer-to-peer chat rooms that stay separate from Pi sessions, prompts, and model context. | `pi install npm:@narumitw/pi-chat` |
 | [`pi-fleet`](./packages/pi-fleet) | Start a separate Pi process in a terminal split and connect explicit local Pi sessions for bounded messages and one-turn requests. | `pi install npm:@narumitw/pi-fleet` |
-| [`pi-herdr`](./packages/pi-herdr) | Report Pi lifecycle state to Herdr and bundle safe Herdr terminal-orchestration guidance. | `pi install npm:@narumitw/pi-herdr` |
 
 ### Accounts and data
 
@@ -113,8 +111,8 @@ The deprecated combined `pi-workflow` package has no atomic Plan-to-Goal replace
 | [`pi-cache-hit-monitor`](./packages/pi-cache-hit-monitor) | Show live prompt-cache reuse, token, and estimated cost diagnostics above the editor. | `pi install npm:@narumitw/pi-cache-hit-monitor` |
 | [`pi-github-pr`](./packages/pi-github-pr) | Show current-branch pull request checks, reviews, and comment counts through the authenticated `gh` CLI. | `pi install npm:@narumitw/pi-github-pr` |
 | [`pi-inspect`](./packages/pi-inspect) | Inspect current session context and live tool calls in a private, read-only browser viewer with `/inspect`. | `pi install ./packages/pi-inspect` |
-| [`pi-langfuse`](./packages/pi-langfuse) | Send agent runs, generations, token usage, costs, and tool activity to Langfuse. | `pi install npm:@narumitw/pi-langfuse` |
 | [`pi-notify`](./packages/pi-notify) | Send Telegram reminders when Pi settles, with optional inactivity timing and computer/session/worktree details. | `pi install ./packages/pi-notify` |
+| [`pi-otel`](./packages/pi-otel) | Send agent, model, and tool traces to an OTLP collector or Langfuse. | [Build and load locally](./packages/pi-otel#-install); npm publication pending |
 | [`pi-stamp`](./packages/pi-stamp) | Show configurable timestamps with opt-in assistant metadata, response timing, and tool timing in the TUI transcript. | `pi install npm:@narumitw/pi-stamp` |
 | [`pi-starship`](./packages/pi-starship) | Use a native Starship-style TOML footer with Pi-specific modules and no Starship binary dependency. | `pi install npm:@narumitw/pi-starship` |
 | [`pi-statusline`](./packages/pi-statusline) | Show model, tools, Git state, context usage, tokens, cost, and time in a preset or JSON-configured footer. | `pi install npm:@narumitw/pi-statusline` |
@@ -127,10 +125,11 @@ Choose either `pi-starship` or `pi-statusline`; do not enable both footer extens
 
 | Package | Use it for | Install |
 | --- | --- | --- |
+| [`@narumitw/pi-sync-daemon`](./packages/pi-sync-daemon) | Detached synchronization owner used by Pi Sync; not a Pi extension. | Bundled in Pi Sync; [standalone CLI available separately](./packages/pi-sync-daemon#-install) |
 | [`pi-tui-kit`](./packages/pi-tui-kit) | Extend `@earendil-works/pi-tui` with reusable navigation helpers and declarative action, detail, settings, and multi-select flows. | `npm install @narumitw/pi-tui-kit` |
 
 Libraries are runtime dependencies for extension authors, not standalone Pi extensions. New standard
-manager menus should use `@narumitw/pi-tui-kit`; extensions continue to own domain state,
+manager menus should use `@narumitw/pi-tui-kit`; when using UI libraries, extensions continue to own domain state,
 commands, settings persistence, confirmations, and specialized UI.
 
 ## 🔧 Advanced installation
@@ -144,7 +143,7 @@ Install the repository as one Pi package:
 pi install git:github.com/narumiruna/pi-extensions
 ```
 
-The repository root Pi manifest explicitly lists every extension under `packages/`, so this enables all of them. Its install prepare step builds Inspector browser assets even when Pi omits development dependencies.
+The repository root Pi manifest explicitly lists every extension under `packages/`, so this enables all of them. Its install prepare step generates Kit and pi-sync-daemon runtime JavaScript, then builds Inspector browser assets without hook setup, even when Pi omits development dependencies; normal package builds still emit library declarations.
 
 To load only selected extensions, replace the installed package entry in `~/.pi/agent/settings.json` with a resource filter:
 
@@ -163,6 +162,8 @@ To load only selected extensions, replace the installed package entry in `~/.pi/
 ```
 
 Filters use resource paths relative to the repository root. A package directory such as `packages/pi-accounts` is not enough; select its `src/index.ts` entrypoint.
+
+`pi-herdr` and `pi-rex` are no longer bundled with this repository. Remove their paths from any resource filters that list them. If you installed either separately, use `pi remove <source>` with the original install source to remove it from Pi.
 
 Restart Pi or run `/reload` after changing the filter. Update the checkout later with:
 
@@ -183,9 +184,48 @@ npm test
 npm run check
 ```
 
-`npm test` typechecks the test sources and runs the root and workspace suites with Vitest.
+`npm test` builds prerequisites, typechecks the test sources, and runs the root and workspace suites with Vitest.
+`npm run build` derives dependency-first order from workspace manifests, builds each prerequisite once,
+and stops before consumers if a prerequisite fails; workspace-list order is not a build contract.
+Staged typechecks use the same build planner.
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then
+install [prek](https://prek.j178.dev/) and enable the Git pre-commit hook:
+
+```bash
+uv tool install prek
+prek install
+```
+
+For an existing Husky checkout, run `git config --local --unset-all core.hooksPath`
+before `prek install` if the local hook path is still `.husky/_`.
+Hook installation is explicit; `npm install` does not install Git hooks.
+
+See [`prek.toml`](./prek.toml) for the hook order and file filters. Use `/delete-comment`
+in a trusted Pi checkout to review a cleanup batch and shrink the
+[source comment baseline](./docs/source-comments.md).
+Run the README linter on its own with `uv run scripts/check_readmes.py`.
+Run `prek run --all-files` to run all hooks manually, or select one by ID, such as
+`prek run zizmor --all-files`; typechecks still use the Git index.
+Root `npm run typecheck` uses `tsc-rs` for workspace checks; no compiler flag is needed.
+Root Node.js workflows use [`npmInvocation()`](./scripts/npm-invocation.mjs) to launch npm.
+Biome checks this boundary in `npm run check`.
+The prek hook uses `npm run typecheck -- --staged` to check affected workspaces
+after building their prerequisites.
+`tsc-rs` is an early-release compiler: combined test compilation showed diagnostic
+differences during evaluation, so test compilation and JavaScript/declaration builds
+still use official TypeScript. The runner preserves documentation-only skips and
+full-check fallbacks; it does not download a compiler on demand.
+The selectors treat `prek.toml` changes as full-workspace inputs for typechecks
+and tests.
+During commits, prek temporarily stashes unstaged changes and blocks the commit
+if checks fail or modify files. Review and stage fixes before retrying; the hook
+does not stage them automatically.
+
 See [test performance and isolation](./docs/test-performance.md) for package timing reports,
 cache behavior, and the reviewed shared-module test boundary.
+The [terminal and provider handoff](./docs/verification/terminal-and-provider-handoff.md) retains
+unverified external checks from completed UI changes.
 CI and release use `npm ci` with strict dependency script review and a three-day minimum age for new resolution.
 See [dependency installation policy](./docs/dependency-installation.md) for script approvals, lockfile-age limitations,
 failed-update recovery, urgent-patch review, and toolchain upgrades.
@@ -197,10 +237,10 @@ npm --workspace @narumitw/pi-goal run build --if-present
 pi -e ./packages/pi-goal
 npm run package:pack -- goal
 
-# Another build-backed package uses the same local flow and pack workflow
-npm --workspace @narumitw/pi-file-context run build --if-present
-pi -e ./packages/pi-file-context
-npm run package:pack -- file-context
+# Pi Files requires a local build; it is not yet published to npm
+npm --workspace @narumitw/pi-files run build --if-present
+pi -e ./packages/pi-files
+npm run package:pack -- files
 
 # Libraries use the same generic pack workflow
 npm run package:pack -- tui-kit
@@ -241,9 +281,7 @@ Repository-only documentation, tests, tooling, and path migrations may omit a ch
 `npm run changeset:status` to inspect pending releases. Versioning and publication run through the
 release workflow; initial publication remains the manually approved exception described above.
 
-`@narumitw/pi-tui-kit` remains independently versioned. Publish a new Kit API before raising an
-extension's compatibility floor to consume it; do not release an unpublished Kit API and its first
-consumer together.
+See [coordinated Kit and consumer releases](./docs/coordinated-releases.md) for dependency floors and publication safeguards.
 
 ## 🗂️ Repository structure
 
@@ -251,7 +289,8 @@ consumer together.
 packages/                Extension packages and reusable libraries
 deprecated/              Reference packages excluded from active workspace scripts
 docs/                    Repository conventions and plans
-scripts/                 Shared checks, tests, versioning, and release helpers
+.github/scripts/         GitHub Actions versioning and publishing helpers
+scripts/                 Shared builds, checks, tests, and local workflow helpers
 test/                    Root integration and repository tests
 ```
 
@@ -265,21 +304,17 @@ Reusable libraries publish built ESM and declarations from `dist/`.
 
 The following packages remain available as source references but are excluded from active workspace scripts:
 
-- `pi-biome-lsp` and `pi-python-lsp` — replaced by [`pi-lsp`](./packages/pi-lsp)
 - `pi-codex-accounts` — replaced by [`pi-accounts`](./packages/pi-accounts)
-- `pi-codex-usage` — replaced by [`pi-usage`](./packages/pi-usage)
+- [`pi-file-context`](./deprecated/pi-file-context) and [`pi-edit-scope`](./deprecated/pi-edit-scope) — merged into [`pi-files`](./packages/pi-files); follow the [migration guide](./packages/pi-files/docs/migration.md) and do not co-load predecessors with the successor
 - [`pi-cbmem`](./deprecated/pi-cbmem) — deprecated without a replacement because a simple benchmark found insufficient benefit and substantially higher token usage
-- [`pi-chrome-devtools`](./deprecated/pi-chrome-devtools) — replaced by Chrome DevTools MCP through Pi's native MCP support; review the [migration instructions and compatibility differences](./deprecated/pi-chrome-devtools/README.md#-migration-to-native-mcp)
-- [`pi-firecrawl`](./deprecated/pi-firecrawl) — replaced by Firecrawl MCP through Pi's native MCP support; follow the [migration instructions](./deprecated/pi-firecrawl/README.md#-migration-to-native-mcp)
 - `pi-retry` — replaced by Pi's built-in provider retry and timeout behavior
 - `pi-google-genai` — replaced by the `grounding-with-google-genai` agent skill
 - `pi-image-drop` — deprecated without a replacement
+- [`pi-typesafe`](./deprecated/pi-typesafe), [`pi-typesafe-compact`](./deprecated/pi-typesafe-compact), and [`pi-typesafe-search`](./deprecated/pi-typesafe-search) — deprecated without a replacement; source retained for reference, with no npm registry deprecation or new release
 - [`pi-workflow`](./deprecated/pi-workflow) — replaced by focused Plan and Goal products; atomic Plan-to-Goal handoff has [no replacement](./deprecated/pi-workflow/README.md#-migration-from-pi-workflow)
 - `pi-jupyter` — deprecated without a replacement
 - `pi-webui` — deprecated without a replacement
-- `pi-auto-thinking`
 - `pi-sidebar`
-- `pi-telegram-bot`
 - `pi-telegraph`
 - `pi-wait-what`
 

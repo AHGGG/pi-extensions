@@ -1,5 +1,48 @@
 # @narumitw/pi-stamp
 
+## 0.54.5
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.54.4
+
+### Patch Changes
+
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
+## 0.54.3
+
+### Patch Changes
+
+- Updated dependencies [1cbb470]
+  - @narumitw/pi-tui-kit@0.71.0
+
+## 0.54.2
+
+### Patch Changes
+
+- Updated dependencies [cf7b63d]
+  - @narumitw/pi-tui-kit@0.70.0
+
+## 0.54.1
+
+### Patch Changes
+
+- e484010: Include the existing package-root CHANGELOG.md in extension tarballs so Pi can show native update notices. Keep Changesets version headings and Pi's first-observation and collapseChangelog behavior unchanged.
+- Updated dependencies [54f2700]
+- Updated dependencies [6c76ef1]
+  - @narumitw/pi-tui-kit@0.69.0
+
+## 0.54.0
+
+### Minor Changes
+
+- ced6be5: Add a main-menu Presets action with Compact, Model, Usage, Cost, Abnormal, Detailed, and None starting points for assistant metadata and independent Settings controls for layout, model provenance, token fields, call cost, stop reasons, and opt-in debug data. Preserve legacy metadata settings on read and translate them on the next explicit save without changing unrelated settings. Require the TUI Kit fixes for bounded menus and readable settings values at narrow widths. Keep action-screen summaries concise, describe every main-menu action, and mark the current preset. Apply preset changes immediately to the original right-aligned transcript Stamp rows as the TUI cursor moves, without a separate preview block. When a Stamp has no saved metadata, recover ordinary display fields from its matching earlier assistant response on the active branch; preserve saved metadata and retain the result after confirmation. Never recover response content, IDs, diagnostics, or raw/current Thinking. Keep recording settings, saved entries, transcript expansion, and unrelated preferences unchanged. Save only after confirmation and retain an ordinary RPC selector without cursor previews.
+
 ## 0.53.0
 
 ### Minor Changes

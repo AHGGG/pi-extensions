@@ -1,6 +1,6 @@
 import { join } from "node:path";
-import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { ScratchpadError, ScratchpadStore } from "./scratchpad-store.js";
 import type { CodexCompactSettingsRuntime } from "./settings.js";
 import { terminalText } from "./terminal.js";

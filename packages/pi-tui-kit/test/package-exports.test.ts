@@ -28,12 +28,77 @@ test("passive widget entry keeps its eager graph limited to display helpers and 
   assert.ok(external.every((entry) => entry.external && entry.path === "@earendil-works/pi-tui"));
 });
 
+test("floating frame entry loads only native Pi TUI", async () => {
+  const result = await build({
+    entryPoints: [path.join(packageRoot, "dist/floating-frame.js")],
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    packages: "external",
+    write: false,
+    metafile: true,
+  });
+  assert.deepEqual(
+    Object.keys(result.metafile.inputs).map((input) => path.basename(input)),
+    ["floating-frame.js"],
+  );
+  const imports = Object.values(result.metafile.outputs).flatMap((output) => output.imports);
+  assert.ok(imports.length > 0);
+  assert.ok(imports.every((entry) => entry.external && entry.path === "@earendil-works/pi-tui"));
+});
+
+test("fullscreen handoff entry has no eager runtime dependencies", async () => {
+  const result = await build({
+    entryPoints: [path.join(packageRoot, "dist/fullscreen-handoff.js")],
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    packages: "external",
+    write: false,
+    metafile: true,
+  });
+  assert.deepEqual(
+    Object.keys(result.metafile.inputs).map((input) => path.basename(input)),
+    ["fullscreen-handoff.js"],
+  );
+  assert.deepEqual(
+    Object.values(result.metafile.outputs).flatMap((output) => output.imports),
+    [],
+  );
+});
+
+test("key syntax entry has no eager runtime dependencies", async () => {
+  const result = await build({
+    stdin: {
+      contents: 'export { canonicalizeConfiguredKey } from "@narumitw/pi-tui-kit/key-syntax";',
+      resolveDir: packageRoot,
+    },
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    write: false,
+    metafile: true,
+  });
+  assert.deepEqual(
+    Object.keys(result.metafile.inputs)
+      .map((input) => path.basename(input))
+      .sort(),
+    ["<stdin>", "key-matching.js"],
+  );
+  assert.deepEqual(
+    Object.values(result.metafile.outputs).flatMap((output) => output.imports),
+    [],
+  );
+});
+
 test("built package entrypoints resolve their documented exports", async (t) => {
   const productionSpecifier = "@narumitw/pi-tui-kit";
   const confirmationSpecifier = "@narumitw/pi-tui-kit/confirmation";
   const customInteractionSpecifier = "@narumitw/pi-tui-kit/custom-interaction";
   const documentReviewSpecifier = "@narumitw/pi-tui-kit/document-review";
   const editorStatusWidgetSpecifier = "@narumitw/pi-tui-kit/editor-status-widget";
+  const floatingFrameSpecifier = "@narumitw/pi-tui-kit/floating-frame";
+  const fullscreenHandoffSpecifier = "@narumitw/pi-tui-kit/fullscreen-handoff";
   const interactionHintsSpecifier = "@narumitw/pi-tui-kit/interaction-hints";
   const liveChoiceSpecifier = "@narumitw/pi-tui-kit/live-choice";
   const multiSelectSpecifier = "@narumitw/pi-tui-kit/multi-select";
@@ -48,7 +113,11 @@ test("built package entrypoints resolve their documented exports", async (t) => 
   const customInteraction = await import(customInteractionSpecifier);
   const documentReview = await import(documentReviewSpecifier);
   const editorStatusWidget = await import(editorStatusWidgetSpecifier);
+  const floatingFrame = await import(floatingFrameSpecifier);
+  const fullscreenHandoff = await import(fullscreenHandoffSpecifier);
   const interactionHints = await import(interactionHintsSpecifier);
+  const keySyntaxSpecifier = "@narumitw/pi-tui-kit/key-syntax";
+  const keySyntax = await import(keySyntaxSpecifier);
   const liveChoice = await import(liveChoiceSpecifier);
   const multiSelect = await import(multiSelectSpecifier);
   const questionnaire = await import(questionnaireSpecifier);
@@ -57,10 +126,13 @@ test("built package entrypoints resolve their documented exports", async (t) => 
   const terminalDocument = await import(terminalDocumentSpecifier);
   const terminalText = await import(terminalTextSpecifier);
   const testing = await import(testingSpecifier);
-  assert.equal(production.PI_EXTENSION_MENU_API_VERSION, 22);
+  assert.equal(production.PI_EXTENSION_MENU_API_VERSION, 23);
   assert.equal(typeof production.renderBoundedFrame, "function");
   assert.equal(typeof production.renderBoundedFrameLayout, "function");
+  assert.equal(typeof production.createFramedSettingsMouseRouter, "function");
   assert.equal(typeof production.canonicalizeConfiguredKey, "function");
+  assert.deepEqual(Object.keys(keySyntax), ["canonicalizeConfiguredKey"]);
+  assert.equal(keySyntax.canonicalizeConfiguredKey, production.canonicalizeConfiguredKey);
   assert.equal(production.canonicalizeConfiguredKey("ALT+CTRL++"), "ctrl+alt++");
   assert.equal(production.canonicalizeConfiguredKey("PAGEUP"), "pageUp");
   assert.equal("configuredKeysOverlap" in production, false);
@@ -72,6 +144,11 @@ test("built package entrypoints resolve their documented exports", async (t) => 
   assert.equal(typeof production.HorizontalRule, "function");
   assert.equal(typeof production.runConfirmation, "function");
   assert.equal(typeof production.runCustomInteraction, "function");
+  assert.equal(production.FloatingFrame, floatingFrame.FloatingFrame);
+  assert.equal(production.createFullscreenHandoff, fullscreenHandoff.createFullscreenHandoff);
+  for (const helper of ["FullscreenTerminal", "createFullscreenHarness", "fullscreenMounted"]) {
+    assert.equal(helper in production, false);
+  }
   assert.equal(typeof production.runDocumentReview, "function");
   assert.equal(typeof production.runLiveChoice, "function");
   assert.equal(typeof production.createMermaidMarkdownTransformer, "function");
@@ -91,6 +168,8 @@ test("built package entrypoints resolve their documented exports", async (t) => 
   assert.deepEqual(Object.keys(customInteraction), ["runCustomInteraction"]);
   assert.deepEqual(Object.keys(documentReview), ["runDocumentReview"]);
   assert.deepEqual(Object.keys(editorStatusWidget), ["EditorStatusWidget"]);
+  assert.deepEqual(Object.keys(floatingFrame), ["FloatingFrame"]);
+  assert.deepEqual(Object.keys(fullscreenHandoff), ["createFullscreenHandoff"]);
   assert.deepEqual(Object.keys(interactionHints), ["formatInteractionHints"]);
   assert.deepEqual(Object.keys(liveChoice), ["runLiveChoice"]);
   assert.deepEqual(Object.keys(multiSelect), ["runMultiSelect"]);
@@ -99,7 +178,13 @@ test("built package entrypoints resolve their documented exports", async (t) => 
   assert.deepEqual(Object.keys(task), ["runTask"]);
   assert.deepEqual(Object.keys(terminalDocument).sort(), ["hardWrapTerminalDocument", "sanitizeTerminalDocument"]);
   assert.deepEqual(Object.keys(terminalText), ["sanitizeTerminalText"]);
-  assert.deepEqual(Object.keys(testing).sort(), ["createRpcHarness", "createTuiHarness"]);
+  assert.deepEqual(Object.keys(testing).sort(), [
+    "FullscreenTerminal",
+    "createFullscreenHarness",
+    "createRpcHarness",
+    "createTuiHarness",
+    "fullscreenMounted",
+  ]);
 
   const cacheRoot = path.resolve("node_modules/.cache");
   mkdirSync(cacheRoot, { recursive: true });
@@ -113,6 +198,17 @@ test("built package entrypoints resolve their documented exports", async (t) => 
       `import { runCustomInteraction, type RunCustomInteractionResult } from "@narumitw/pi-tui-kit/custom-interaction";\n` +
       `import { runDocumentReview, type DocumentReviewConfirmation, type DocumentCopyAction as FocusedCopyAction, type DocumentCopyContext as FocusedCopyContext } from "@narumitw/pi-tui-kit/document-review";\n` +
       `import { EditorStatusWidget } from "@narumitw/pi-tui-kit/editor-status-widget";\n` +
+      `import { FloatingFrame, type FloatingViewport, type FloatingFrameOptions } from "@narumitw/pi-tui-kit/floating-frame";\n` +
+      `declare const floatingOptions: FloatingFrameOptions;\n` +
+      `const floating: import("@narumitw/pi-tui-kit").FloatingFrame = new FloatingFrame(floatingOptions);\n` +
+      `const viewport: FloatingViewport = floating.viewport; floating.move(1, 1); floating.resize(1, 1); void viewport;\n` +
+      `import { createFullscreenHandoff, type FullscreenHandoff, type FullscreenHandoffOptions } from "@narumitw/pi-tui-kit/fullscreen-handoff";\n` +
+      `declare const parent: import("@earendil-works/pi-tui").TUI;\n` +
+      `const handoffOptions: FullscreenHandoffOptions = { isCurrent: () => true, canRestoreParent: () => true };\n` +
+      `const handoff: FullscreenHandoff<typeof parent> = createFullscreenHandoff(parent, handoffOptions);\n` +
+      `void handoff.enter(() => parent); void handoff.restore();\n` +
+      `// @ts-expect-error Child creation must be synchronous.\n` +
+      `void handoff.enter(async () => parent);\n` +
       `import { formatInteractionHints, type FormatInteractionHintsOptions, type InteractionHint, type InteractionKeybindings } from "@narumitw/pi-tui-kit/interaction-hints";\n` +
       `import { runLiveChoice, type RunLiveChoiceResult } from "@narumitw/pi-tui-kit/live-choice";\n` +
       `import { runMultiSelect, type RunMultiSelectOptions } from "@narumitw/pi-tui-kit/multi-select";\n` +
@@ -122,12 +218,18 @@ test("built package entrypoints resolve their documented exports", async (t) => 
       `import { hardWrapTerminalDocument, sanitizeTerminalDocument } from "@narumitw/pi-tui-kit/terminal-document";\n` +
       `import { sanitizeTerminalText } from "@narumitw/pi-tui-kit/terminal-text";\n` +
       `import { createRpcHarness, createTuiHarness } from "@narumitw/pi-tui-kit/testing";\n` +
-      `const version: 22 = PI_EXTENSION_MENU_API_VERSION;\n` +
+      `const version: 23 = PI_EXTENSION_MENU_API_VERSION;\n` +
       `const frame: import("@narumitw/pi-tui-kit").BoundedFrameOptions = { width: 20, maxRows: 3, rule: "─", title: [], content: ["row"] };\n` +
       `void (await import("@narumitw/pi-tui-kit")).renderBoundedFrame(frame);\n` +
       `const layout: import("@narumitw/pi-tui-kit").BoundedFrameLayout = (await import("@narumitw/pi-tui-kit")).renderBoundedFrameLayout(frame);\n` +
       `const mapping: import("@narumitw/pi-tui-kit").BoundedFrameContentRow | undefined = layout.contentRows[0];\n` +
-      `const canonicalKey: import("@earendil-works/pi-tui").KeyId | undefined = (await import("@narumitw/pi-tui-kit")).canonicalizeConfiguredKey("ctrl++");\n` +
+      `import { canonicalizeConfiguredKey } from "@narumitw/pi-tui-kit/key-syntax";\n` +
+      `import { createFramedSettingsMouseRouter, type FramedSettingsMouseLayout, type FramedSettingsMouseRouter } from "@narumitw/pi-tui-kit";\n` +
+      `const canonicalKey: import("@earendil-works/pi-tui").KeyId | undefined = canonicalizeConfiguredKey("ctrl++");\n` +
+      `declare const list: import("@earendil-works/pi-tui").SettingsList;\n` +
+      `const router: FramedSettingsMouseRouter = createFramedSettingsMouseRouter((event) => list.handleMouse(event));\n` +
+      `const geometry: FramedSettingsMouseLayout = { width: 20, nativeHeight: 1, rows: layout.contentRows };\n` +
+      `router.setLayout(geometry); router.clear();\n` +
       `void mapping; void canonicalKey;\n` +
       `const keybindings: InteractionKeybindings<"confirm"> = { getKeys: () => ["return"] };\n` +
       `const hints: InteractionHint<"confirm">[] = [{ bindings: ["confirm"], label: sanitizeTerminalText("apply") }];\n` +
@@ -170,7 +272,7 @@ test("built package entrypoints resolve their documented exports", async (t) => 
     path.join(fixture, "tsconfig.json"),
     JSON.stringify({
       compilerOptions: {
-        target: "ES2022",
+        target: "ES2024",
         module: "NodeNext",
         moduleResolution: "NodeNext",
         strict: true,

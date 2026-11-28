@@ -1,9 +1,9 @@
+import { stripVTControlCharacters } from "node:util";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import { loadConfig } from "../settings/config.js";
-import { activeLocalConfigPath } from "../settings/config-file.js";
-import { readLocalConfigObject } from "../settings/settings-store.js";
+import { createSettingsConfigView, syncCheckConfigFingerprint } from "../settings/config.js";
+import { type LocalConfigDocument, readActiveLocalConfigDocumentForRepair } from "../settings/config-file.js";
 import type { AnySyncConfig } from "../settings/settings-types.js";
-import { isCloudflareR2Endpoint, ownRecord } from "../settings/settings-validation.js";
+import { isCloudflareR2Endpoint } from "../settings/settings-validation.js";
 import {
   inspectOperationAvailability,
   type OperationAvailability,
@@ -11,34 +11,32 @@ import {
   operationCanRecover,
 } from "../state/operation-availability.js";
 import { readStateForConfig, syncStateFingerprint } from "../state/sync-state-store.js";
+import { sameSyncExclude } from "../sync/exclude-policy.js";
 import { errorMessage } from "../sync/sync-errors.js";
 import type { StartupObservation } from "../sync/sync-inspection.js";
-import { compareSyncInclude, syncIncludeSelection } from "../sync/sync-policy.js";
-import { automaticSyncSummary } from "./automatic-sync-summary.js";
+import { compareSyncInclude, syncSelectionHasContent, syncSessionsSelected } from "../sync/sync-policy.js";
 import {
   observationMatchesConfig,
   observationSummary,
   type SyncAttentionState,
   syncAttentionMatchesConfig,
 } from "./sync-attention.js";
-import { startupTransferSummary } from "./sync-behavior.js";
-import { countValidSyncSetups } from "./sync-setups-ui.js";
+import { hasAnotherSwitchableSetup } from "./sync-setups-ui.js";
 import { safeTerminalText } from "./terminal-text.js";
 
 export const MAIN_MENU_ACTIONS = [
   "Sync now",
-  "Pull from remote…",
-  "Push to remote…",
+  "Pull from remote",
+  "Push to remote",
   "View differences",
-  "Check remote status",
   "Settings",
   "History",
-  "Diagnostics",
 ] as const;
 
 export interface ManagerDescription {
   title: string;
   actions: string[];
+  configReview?: { setupName: string; fingerprint: string };
   operation?: OperationAvailability;
   attention?: SyncAttentionState;
   observation?: StartupObservation;
@@ -52,35 +50,35 @@ export async function describeManagerState(
   inspectOperation: () => Promise<OperationAvailability> = inspectOperationAvailability,
   observation?: StartupObservation,
 ): Promise<ManagerDescription> {
-  let raw: Record<string, unknown> | undefined;
+  signal?.throwIfAborted();
+  let document: LocalConfigDocument | undefined;
+  let view: ReturnType<typeof createSettingsConfigView> | undefined;
   try {
-    raw = await readLocalConfigObject();
+    document = await readActiveLocalConfigDocumentForRepair();
+    signal?.throwIfAborted();
+    if (document) view = createSettingsConfigView(document);
   } catch (error) {
+    signal?.throwIfAborted();
     return {
       title: [
         "Manage sync",
         "",
         "Settings file needs repair. Automatic sync and settings writes are paused.",
         `Error: ${safeTerminalText(errorMessage(error))}`,
-        `File: ${safeTerminalText(await activeLocalConfigPath())}`,
+        ...(document ? [`File: ${safeTerminalText(document.path)}`] : []),
         "",
-        "Repair the JSON file, then reopen /sync.",
+        "Resolve the settings error, then reopen /sync.",
       ].join("\n"),
       actions: ["Help"],
     };
   }
-  if (!raw) {
+  if (!view || !document) {
     return {
       title: ["Manage sync", "", "Not set up.", "", "What do you want to do?"].join("\n"),
       actions: ["Set up sync", "Help"],
     };
   }
-  const configuredTargets = ownRecord(raw.syncSetups);
-  if (
-    (raw.version === 3 || raw.version === 4 || raw.version === 5) &&
-    configuredTargets &&
-    Object.keys(configuredTargets).length === 0
-  ) {
+  if (view.setupNames.length === 0) {
     return {
       title: [
         "Manage sync",
@@ -94,26 +92,38 @@ export async function describeManagerState(
     };
   }
   try {
-    const config = await loadConfig();
+    signal?.throwIfAborted();
+    const config = await view.observe(undefined, signal);
+    signal?.throwIfAborted();
     const operation = await inspectOperation();
+    signal?.throwIfAborted();
     const changesBlocked = operationBlocksChanges(operation);
-    const selection = syncIncludeSelection(config.include);
     let currentAttention: SyncAttentionState | undefined;
+    let alternateUsable = false;
     if (attention) {
       try {
         const attentionConfig =
-          attention.decision.setupName === config.setupName ? config : await loadConfig(attention.decision.setupName);
+          attention.decision.setupName === config.setupName
+            ? config
+            : await view.observe(attention.decision.setupName, signal);
+        alternateUsable = attentionConfig.setupName !== config.setupName;
         if (syncAttentionMatchesConfig(attention, attentionConfig)) currentAttention = attention;
       } catch {
         currentAttention = undefined;
       }
-      if (signal?.aborted) throw signal.reason;
+      signal?.throwIfAborted();
     }
     const attentionComparison = currentAttention
       ? compareSyncInclude(currentAttention.decision.localInclude, currentAttention.decision.remoteInclude)
       : undefined;
-    const noSyncedContent = config.include.length === 0;
+    const attentionExclusionsDiffer = currentAttention
+      ? !sameSyncExclude(currentAttention.decision.localExclude, currentAttention.decision.remoteExclude)
+      : false;
+    const attentionDirectoryPolicy =
+      currentAttention?.decision.localDirectory || currentAttention?.decision.remoteDirectory;
+    const noSyncedContent = !syncSelectionHasContent(config);
     const syncState = changesBlocked ? undefined : await readStateForConfig(config).catch(() => undefined);
+    signal?.throwIfAborted();
     const currentObservation =
       observation &&
       observationMatchesConfig(observation, config) &&
@@ -121,61 +131,52 @@ export async function describeManagerState(
       syncStateFingerprint(syncState) === observation.inspection.stateIdentity
         ? observation
         : undefined;
-    const lastAppliedSnapshot = changesBlocked
-      ? "Unavailable while operations are locked"
-      : syncState?.lastAppliedSnapshot
-        ? `${truncateToWidth(safeTerminalText(syncState.lastAppliedSnapshot), 20, "…")} (application time unavailable; full ID in History)`
-        : syncState
-          ? "Never synced"
-          : "Unavailable";
-    const canSwitch = (await countValidSyncSetups(configuredTargets, signal)) > 1;
+    const lastAppliedSnapshot = syncState?.lastAppliedSnapshot
+      ? truncatePlainText(syncState.lastAppliedSnapshot, 40)
+      : syncState
+        ? "Never synced"
+        : "Unavailable";
+    const canSwitch = !changesBlocked && (alternateUsable || (await hasAnotherSwitchableSetup(view, signal)));
+    signal?.throwIfAborted();
     const mainActions: string[] = [...MAIN_MENU_ACTIONS];
-    if (config.agentMode && !noSyncedContent) mainActions.splice(1, 0, "Retry refused model result…");
     if (canSwitch) mainActions.push("Switch sync setup");
     if (syncState?.unresolved?.length) mainActions.unshift("Review unresolved conflicts");
     const ordinaryTitle = [
       "Manage sync",
-      "",
       `Current sync setup: ${safeTerminalText(config.setupName)}`,
       `Storage: ${backendStorageDescription(config)}`,
-      "CURRENT STATE",
+      ...(config.scope ? ["Sync scope: Pi agent directory, with exclusions"] : []),
       ...(syncState?.unresolved?.length
-        ? [
-            `Unresolved: ${syncState.unresolved.length} dependency groups · choose Review unresolved conflicts`,
-            `Last observed: ${safeTerminalText(syncState.lastObservedSnapshot ?? "unknown")}`,
-          ]
+        ? [`Unresolved: ${syncState.unresolved.length} dependency groups · review needed`]
         : []),
       ...(currentAttention
         ? [
             currentAttention.decision.setupName === config.setupName
               ? "Sync status: Review needed"
               : `Sync status: Review needed for setup ${safeTerminalText(currentAttention.decision.setupName)}`,
-            attentionComparison?.remoteOnly.length === 0 && attentionComparison.localOnly.length === 0
-              ? "Only the synced-content order differs."
-              : `Remote-only paths: ${attentionComparison?.remoteOnly.length ?? 0} · Device-only paths: ${attentionComparison?.localOnly.length ?? 0}`,
-            "Nothing has been changed.",
+            attentionDirectoryPolicy
+              ? "Sync scopes or directory rules differ."
+              : attentionComparison?.remoteOnly.length === 0 && attentionComparison.localOnly.length === 0
+                ? attentionExclusionsDiffer
+                  ? "Synced-content exclusion rules differ."
+                  : "Only the synced-content order differs."
+                : `Remote-only paths: ${attentionComparison?.remoteOnly.length ?? 0} · Device-only paths: ${attentionComparison?.localOnly.length ?? 0}${attentionExclusionsDiffer ? " · Exclusion rules differ." : ""}`,
           ]
         : currentObservation
-          ? [
-              `Startup check (${safeTerminalText(currentObservation.checkedAt)}): ${observationSummary(currentObservation)}`,
-              "Check-time observation only; synchronization rechecks current content.",
-            ]
+          ? [`Observed ${safeTerminalText(currentObservation.checkedAt)}: ${observationSummary(currentObservation)}`]
           : ["Remote status: Not checked"]),
-      `Included: ${selection.builtIns.length} built-in group${selection.builtIns.length === 1 ? "" : "s"} · ${selection.custom.length} extra path${selection.custom.length === 1 ? "" : "s"} · Sessions ${selection.sessions ? "on" : "off"}`,
-      `Automatic sync: ${automaticSyncSummary(config.automatic)}`,
-      `Startup transfer: ${startupTransferSummary(config)}`,
-      `Agent mode: ${config.agentMode ? "On (experimental; autonomous merged sync)" : "Off"}`,
-      ...(config.continuous ? await (await import("../sync/continuous-record.js")).continuousStatusLines(config) : []),
-      `Last applied: ${lastAppliedSnapshot}`,
+      `Last applied snapshot: ${lastAppliedSnapshot}`,
+      ...(config.automaticTransfer || (config.automatic && syncSessionsSelected(config))
+        ? ["Automatic transfer permission: On · see Settings"]
+        : []),
       ...(noSyncedContent
         ? ["", "No included content is selected. Choose included content in Settings before syncing."]
         : []),
-      "",
-      "ACTIONS · transfer, inspect, or manage",
     ];
     return {
       title: (changesBlocked ? ["Manage sync", ...operationStatusLines(operation)] : ordinaryTitle).join("\n"),
       actions: operationActions(operation, noSyncedContent, canSwitch, mainActions),
+      configReview: { setupName: config.setupName, fingerprint: syncCheckConfigFingerprint(config) },
       operation,
       ...(currentObservation ? { observation: currentObservation } : {}),
       ...(currentAttention
@@ -187,15 +188,15 @@ export async function describeManagerState(
         : {}),
     };
   } catch (error) {
-    if (signal?.aborted) throw error;
+    signal?.throwIfAborted();
     return {
       title: [
         "Manage sync",
         "",
         "Settings need attention. Automatic sync is paused.",
-        `Current sync setup: ${safeTerminalText(typeof raw.activeSyncSetup === "string" ? raw.activeSyncSetup : "none")}`,
+        `Current sync setup: ${safeTerminalText(view.activeSetupName ?? "none")}`,
         `Error: ${safeTerminalText(errorMessage(error))}`,
-        `File: ${safeTerminalText(await activeLocalConfigPath())}`,
+        `File: ${safeTerminalText(document.path)}`,
         "",
         "What do you want to do?",
       ].join("\n"),
@@ -222,7 +223,6 @@ function operationActions(
         "Settings",
         ...(canSwitch ? ["Switch sync setup"] : []),
         "History",
-        "Diagnostics",
       ]
     : mainActions;
 }
@@ -232,7 +232,7 @@ function operationStatusLines(operation: OperationAvailability): string[] {
     case "free":
       return [];
     case "live": {
-      const command = truncateToWidth(safeTerminalText(operation.lock.command), 16, "…");
+      const command = truncatePlainText(operation.lock.command, 16);
       return [
         `Running: ${command} (pid ${operation.lock.pid}). Wait, then refresh; Transfer actions and Settings return.`,
       ];
@@ -254,6 +254,11 @@ function operationStatusLines(operation: OperationAvailability): string[] {
   }
 }
 
+function truncatePlainText(value: string, width: number) {
+  const text = safeTerminalText(stripVTControlCharacters(value));
+  return stripVTControlCharacters(truncateToWidth(text, width, "…"));
+}
+
 export function backendStorageDescription(config: AnySyncConfig) {
   const connection = safeTerminalText(config.connectionName);
   switch (config.backend.type) {
@@ -262,11 +267,14 @@ export function backendStorageDescription(config: AnySyncConfig) {
         config.backend.profile.kind === "r2" || isCloudflareR2Endpoint(config.backend.profile.endpoint)
           ? "Cloudflare R2"
           : "S3-compatible";
-      return `${type} · ${connection} · ${safeTerminalText(config.backend.destination.bucket)}`;
+      const { bucket, prefix } = config.backend.destination;
+      return `${type} · ${connection} · ${safeTerminalText(bucket)} · ${safeTerminalText(prefix)}`;
     }
     case "webdav":
       return `WebDAV · ${connection} · ${safeTerminalText(config.backend.destination.path)}`;
-    case "git":
-      return `Git · ${connection} · ${safeTerminalText(config.backend.destination.branch)}`;
+    case "git": {
+      const { branch, directory } = config.backend.destination;
+      return `Git · ${connection} · ${safeTerminalText(branch)} · ${safeTerminalText(directory)}`;
+    }
   }
 }

@@ -1,5 +1,160 @@
 # @narumitw/pi-starship
 
+## 0.67.6
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.67.5
+
+### Patch Changes
+
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
+## 0.67.4
+
+### Patch Changes
+
+- 252dcc0: Skip session history calculations that the footer does not display, and reuse unchanged usage or branch data across redraws. Keep visible context-window usage current when Pi changes model routing.
+- Updated dependencies [1cbb470]
+  - @narumitw/pi-tui-kit@0.71.0
+
+## 0.67.3
+
+### Patch Changes
+
+- 25eef0a: Update the runtime libraries for AgentFS shell execution, Langfuse trace export, Starship pattern matching, subagent ignore rules, and sync daemon XML parsing and glob matching.
+
+## 0.67.2
+
+### Patch Changes
+
+- Updated dependencies [cf7b63d]
+  - @narumitw/pi-tui-kit@0.70.0
+
+## 0.67.1
+
+### Patch Changes
+
+- 45401e4: Update runtime dependencies within supported peer dependency ranges.
+
+## 0.67.0
+
+### Minor Changes
+
+- bf4dd89: Place individual public extension statuses with `${extension_status.<raw-key>}` in the root format. Aggregate statuses, including those reached through `$all`, exclude explicitly placed keys. Individual references reuse the existing status format, icons, and per-key styles without changing producer keys or saved settings. Omit status content that becomes empty after formatting so it cannot consume the limit or leave static decoration.
+
+## 0.66.0
+
+### Minor Changes
+
+- 50292b9: Add an opt-in `tokens_per_second` footer module that shows the latest completed assistant response's average output rate on the active branch using Pi's recorded token usage and response duration. Hide unavailable or unsuccessful measurements without changing existing layouts or usage totals.
+
+## 0.65.2
+
+### Patch Changes
+
+- bed3e2b: Retain provider-total provenance across all session usage entries without changing numeric costs. Show the source in `/statusline status` and the optional Starship cost `$source` variable; mixed, legacy, empty, and incomplete totals remain unconfirmed.
+- 54f2700: Preserve fullscreen viewport capture through custom list wrappers so default and configured paging keys reach the focused list. Keep native transcript search, unrelated overlays, free-text modes, paste, and hard cancellation unchanged. Filter Kit key hints according to each screen's capture policy.
+  
+  Update Recall and File Context to the current Kit dependency range. The selected consumer releases require the fixed Kit patch through Changesets dependency-floor updates.
+- e484010: Include the existing package-root CHANGELOG.md in extension tarballs so Pi can show native update notices. Keep Changesets version headings and Pi's first-observation and collapseChangelog behavior unchanged.
+- 0339567: Bound native Git command output and reject truncated Git, workspace, and pull request metadata before parsing or fallback.
+- Updated dependencies [54f2700]
+- Updated dependencies [6c76ef1]
+  - @narumitw/pi-tui-kit@0.69.0
+
+## 0.65.1
+
+### Patch Changes
+
+- 9d3e0d7: Unreference passive refresh, debounce, expiry, and background startup timers so they do not keep the host process alive when other work has stopped. Keep normal cancellation and resource cleanup unchanged.
+- Updated dependencies [9d3e0d7]
+  - @narumitw/pi-tui-kit@0.68.1
+
+## 0.65.0
+
+### Minor Changes
+
+- 1bf8506: Add Lualine Bubbles, Eviline, Slanted Gaps, Catppuccin Tmux, Dracula Tmux, Powerlevel10k Lean, and Oh My Posh Atomic presets. Refresh the existing Pastel Powerline, Gruvbox Rainbow, and Tokyo Night layouts without changing their IDs or rewriting saved settings.
+  
+  The ten layouts use local Pi and Git modules, preserve public extension statuses on a conditional line, and include font requirements and upstream attribution. Catppuccin Tmux uses one main row with workspace details on the left and session details on the right, retaining its Mocha palette and rounded labels without stacking the Pi and model pills. Shared Powerline segments retain their transitions when a companion field is hidden or unavailable. Existing copies of refreshed presets remain usable and can appear as custom configurations until explicitly replaced.
+  
+  Correct Eviline backgrounds, Tokyo Night model/thinking transitions, and Jetpack progress separators. Tool names no longer add footer rows, and oversized graphemes use a width-safe ellipsis fallback. Rename the display labels No Runtime Versions to Session Indicators and Pure Preset to Pure, preserve their IDs, and correct the Bubbles description and upstream-source guidance.
+
+## 0.64.3
+
+### Patch Changes
+
+- da96231: Keep ambiguous legacy Backspace input with the configuration chat editor instead of treating it as a cancel shortcut. Preserve explicitly encoded cancellation keys, native editing and viewport precedence, and normal response cancellation.
+
+## 0.64.2
+
+### Patch Changes
+
+- Updated dependencies [a21d39b]
+- Updated dependencies [f68aa54]
+- Updated dependencies [b062d21]
+  - @narumitw/pi-tui-kit@0.68.0
+
+## 0.64.1
+
+### Patch Changes
+
+- 57eeae7: Add the opt-in `createFullscreenHandoff()` resource and native test harness. Share terminal entry/exit drain, cancellation-safe restoration, keyboard-protocol recovery, owned overlay handling, and cleanup errors through public Pi TUI APIs. Keep ordinary Kit interactions unchanged.
+  
+  Use the resource in Starship's configuration chat and BTW's multi-screen workspace. Keep each extension's input policy, layouts, domain state, permissions, and persistence local. BTW now waits for native input drain before entry. Changesets raises both consumer floors to the Kit API release; dependent publication requires its exact registry artifact.
+- b46fd49: Put Apply first in profile actions, followed by Review TOML, Edit TOML, Duplicate, Rename, and Delete. Keep the apply confirmation and History action order unchanged.
+- Updated dependencies [57eeae7]
+  - @narumitw/pi-tui-kit@0.67.0
+
+## 0.64.0
+
+### Minor Changes
+
+- 31774d2: Move configuration chat to a Starship-owned `TuiAltScreen` with native `ScrollView` history and a fixed editor/preview dock. Suspend the parent TUI while the chat owns the shared terminal and restore ownership before review and save screens. Await native input drain before entering the chat and before returning to the parent. Recheck ownership after entry drain, join cancelled entry work, and restore keyboard protocols if entry is cancelled or fails.
+  
+  History paging now uses `tui.altScreen.pageUp` and `tui.altScreen.pageDown` instead of `tui.editor.pageUp` and `tui.editor.pageDown`; move custom history paging bindings to the viewport actions. Agent behavior, draft permissions, and settings/profile storage are unchanged.
+  
+  Align tool displays with Pi's built-in message/tool event lifecycle, including streamed arguments, partial results, native edit previews, final diffs, errors, and per-tool clicks. Seed expansion from the parent once and keep subsequent changes local across review. Restrict preview reads to the owned draft and prevent late native preview callbacks from redrawing disposed UI.
+  
+  Document the intentional deviation from Pi's single-renderer guidance and the required lifecycle and physical-terminal checks. This change does not establish a diagnosis or verified fix for the originally reported wheel/key failure.
+
+## 0.63.0
+
+### Minor Changes
+
+- 7e6690c: Restore Pi's native footer from Restore built-in… instead of saving the Starship example. Keep the previous settings bytes in History before removing the active file. Missing settings now leave the native footer active, and presets can still be applied without reloading. Native-mode previews use cached data and do not start collectors until custom settings are applied.
+
+### Patch Changes
+
+- 9af45da: Align configuration-chat hints with Pi core: use lowercase key names and “to” action descriptions, and replace the ambiguous cancellation label with “esc to interrupt” when Escape is available.
+- 584d57b: Keep the configuration chat open on idle Escape instead of opening a review menu. Escape still stops an active response, save shortcuts still open exact-draft review, and Ctrl+C still discards the chat.
+- 06c8567: Allow scrolling configuration chat history with the mouse wheel and configured Editor page-up/page-down keys. Keep the history position stable while new output arrives and resume following output at the bottom.
+- 71a7a29: Support collapsing and expanding configuration-chat tool output with Pi’s app.tools.expand action (Ctrl+O by default), without changing the main conversation. Preserve the local display state across new tool output and theme invalidation.
+
+## 0.62.0
+
+### Minor Changes
+
+- eb69a7c: Simplify the footer menu around agent-assisted configuration, presets, profiles, and recovery. Show configuration health and warnings inline, and give the configuration chat read-only opening snapshots of loaded settings and module state. Keep the existing settings editor command and all review, confirmation, Gist, and History safeguards.
+- 047c6b0: Add a separate fullscreen configuration chat with native Pi message rendering, the bundled skill, and draft-only read, write, and edit tools. Native steering, follow-up, and dequeue actions support messages submitted during a response, with undelivered input restored on cancellation or failure. A direct save shortcut opens reviewed profile creation and shows its active key on the editor border. Hard cancellation restores the active footer without redrawing a replaced session. Short gray editor-border labels show status and controls. Valid edits appear immediately without reload in a bottom-aligned footer preview; the user reviews and saves the draft as a named profile before a separate apply confirmation can change active settings, with History and conflict checks. Declining or failing application retains the saved profile.
+
+### Patch Changes
+
+- 55502a4: Remove the trailing ellipsis from Configure with agent to match other menu-opening labels. Keep the existing conversation, preview, and save behavior unchanged.
+
+## 0.61.0
+
+### Minor Changes
+
+- dee7381: Expand Git, directory, time, language, environment, and Kubernetes settings while preserving existing default footer output. Add bounded version and regex formatting, nested configuration round-tripping, and opt-in Jujutsu, system memory, and Linux battery modules. Keep collectors read-only, cancellable, and separate from rendering.
+  
+  Custom version formats now use formatter variable boundaries and escapes: use `${raw}_suffix` for appended identifier text and `\$` for a literal dollar sign. The existing `v$raw` default remains unchanged.
+
 ## 0.60.1
 
 ### Patch Changes

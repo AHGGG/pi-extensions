@@ -1,9 +1,7 @@
-import {
-  normalizePlanModeCompletion,
-  PLAN_MODE_COMPLETE_TOOL_NAME,
-  planFromCompletionDetails,
-} from "./completion-tool.js";
+import { PLAN_MODE_COMPLETE_TOOL_NAME, planFromCompletionDetails, validatePlanText } from "./completion-tool.js";
 import { type ImplementationModelOverride, isPendingImplementationModelIdentifier } from "./implementation-models.js";
+import type { PlanInteractionMode } from "./interaction-contract.js";
+import { normalizePlanDraftIdentity, type PlanDraftIdentity } from "./plan-draft.js";
 import {
   IMPLEMENTATION_PLAN_RETENTIONS,
   type ImplementationPlanRetention,
@@ -48,8 +46,19 @@ export interface PlanModeWorkflowToolPolicy {
   resolved: boolean;
 }
 
+export interface PlanInteractionRestoration {
+  version: 1;
+  mode: PlanInteractionMode;
+  boundary: { length: number; hash: string };
+}
+
 export interface PlanModeState {
   enabled: boolean;
+  /** An absent value in an enabled legacy workflow means questions. */
+  interactionMode?: PlanInteractionMode;
+  /** Historical model-visible anchors survive toggles and exits, not as active interaction state. */
+  interactionRestorations?: PlanInteractionRestoration[];
+  draft?: PlanDraftIdentity;
   latestPlan?: string;
   latestPlanSource?: PlanCompletionSource;
   awaitingAction: boolean;
@@ -89,6 +98,12 @@ export function restorePlanModeState(entries: unknown[], stateEntryType: string)
   if (!isRecord(entry?.data)) return { enabled: false, awaitingAction: false };
 
   const enabled = entry.data.enabled === true;
+  const interactionMode = entry.data.interactionMode === "discussion" ? "discussion" : "questions";
+  const interactionRestorations = Array.isArray(entry.data.interactionRestorations)
+    ? entry.data.interactionRestorations
+        .map(normalizeInteractionRestoration)
+        .filter((value): value is PlanInteractionRestoration => value !== undefined)
+    : [];
   const persistedSource = enabled ? planCompletionSource(entry.data.latestPlanSource) : undefined;
   const persistedPlan = enabled ? normalizePersistedPlan(entry.data.latestPlan) : undefined;
   const recoveredPlan = enabled && !persistedPlan ? latestCompletionPlan(branch.slice(stateEntryIndex + 1)) : undefined;
@@ -100,6 +115,9 @@ export function restorePlanModeState(entries: unknown[], stateEntryType: string)
     : normalizePendingImplementationRuntime(entry.data.pendingImplementationRuntime);
   return {
     enabled,
+    ...(enabled && entry.data.interactionMode !== undefined ? { interactionMode } : {}),
+    ...(interactionRestorations.length ? { interactionRestorations } : {}),
+    ...(enabled ? { draft: normalizePlanDraftIdentity(entry.data.draft) } : {}),
     latestPlan,
     latestPlanSource: enabled
       ? ((persistedPlan ? persistedSource : undefined) ?? (recoveredPlan ? PLAN_MODE_COMPLETE_TOOL_NAME : undefined))
@@ -115,6 +133,27 @@ export function restorePlanModeState(entries: unknown[], stateEntryType: string)
     appliedThinkingLevel: enabled ? fixedThinkingLevel(entry.data.appliedThinkingLevel) : undefined,
     manualThinkingLevel: enabled ? fixedThinkingLevel(entry.data.manualThinkingLevel) : undefined,
   };
+}
+
+function normalizeInteractionRestoration(value: unknown): PlanInteractionRestoration | undefined {
+  if (
+    !isRecord(value) ||
+    value.version !== 1 ||
+    (value.mode !== "questions" && value.mode !== "discussion") ||
+    !isRecord(value.boundary)
+  )
+    return undefined;
+  const mode = value.mode;
+  const { length, hash } = value.boundary;
+  if (
+    typeof length !== "number" ||
+    !Number.isSafeInteger(length) ||
+    length < 0 ||
+    typeof hash !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(hash)
+  )
+    return undefined;
+  return { version: 1, mode, boundary: { length, hash } };
 }
 
 function normalizeWorkflowToolPolicy(value: unknown): PlanModeWorkflowToolPolicy | undefined {
@@ -139,9 +178,9 @@ function normalizeWorkflowToolPolicy(value: unknown): PlanModeWorkflowToolPolicy
 function normalizeSavedPlan(value: unknown): SavedPlan | undefined {
   if (!isRecord(value)) return undefined;
   const source = planCompletionSource(value.source);
-  const normalized = normalizePlanModeCompletion({ plan: value.plan });
-  if (!source || !normalized.ok) return undefined;
-  return { plan: normalized.plan, source };
+  const plan = normalizePersistedPlan(value.plan);
+  if (!source || !plan) return undefined;
+  return { plan, source };
 }
 
 function normalizePendingImplementationRuntime(value: unknown): PendingImplementationRuntime | undefined {
@@ -176,20 +215,21 @@ function normalizeActiveImplementation(value: unknown): ActiveImplementationPlan
   if (!isRecord(value)) return undefined;
   const id = typeof value.id === "string" && /^[A-Za-z0-9._:-]{1,128}$/u.test(value.id) ? value.id : undefined;
   const source = planCompletionSource(value.source);
-  const normalized = normalizePlanModeCompletion({ plan: value.plan });
+  const plan = normalizePersistedPlan(value.plan);
   const startedAt =
     typeof value.startedAt === "number" && Number.isSafeInteger(value.startedAt) && value.startedAt >= 0
       ? value.startedAt
       : undefined;
-  if (!id || !source || !normalized.ok || startedAt === undefined) return undefined;
+  if (!id || !source || !plan || startedAt === undefined) return undefined;
   const retention = IMPLEMENTATION_PLAN_RETENTIONS.includes(value.retention as ImplementationPlanRetention)
     ? (value.retention as ImplementationPlanRetention)
     : "keep";
-  return { id, plan: normalized.plan, source, startedAt, retention };
+  return { id, plan, source, startedAt, retention };
 }
 
 function normalizePersistedPlan(value: unknown) {
-  const normalized = normalizePlanModeCompletion({ plan: value });
+  if (typeof value !== "string") return undefined;
+  const normalized = validatePlanText(value);
   return normalized.ok ? normalized.plan : undefined;
 }
 

@@ -14,28 +14,31 @@ const VALUE_COLUMN = 29;
 export function formatUsageReport(report: UsageReport, displayState: UsageDisplayState): string {
   const stateLabel = displayState === "current" ? "Current" : "Configured";
   const title =
-    report.providerId === "baseten"
-      ? "Baseten Model APIs Spend"
-      : report.providerId === "deepseek"
-        ? "DeepSeek API Balance"
-        : report.providerId === "fireworks"
-          ? "Fireworks API Spend"
-          : report.providerId === "vercel-ai-gateway"
-            ? "Vercel AI Gateway Credits"
-            : report.providerId === "moonshotai" || report.providerId === "moonshotai-cn"
-              ? `${report.providerName} Balance`
-              : report.providerId === "minimax" || report.providerId === "minimax-cn"
-                ? report.source === "minimax-account-balance"
-                  ? `${report.providerName} API Balance`
-                  : `${report.providerName} Token Plan`
-                : report.source === "openai-chatgpt-auth"
-                  ? `${report.providerName} ChatGPT Plan Status`
-                  : `${report.providerName} Usage`;
+    report.providerId === "anthropic"
+      ? "Claude Extra Usage"
+      : report.providerId === "baseten"
+        ? "Baseten Model APIs Spend"
+        : report.providerId === "deepseek"
+          ? "DeepSeek API Balance"
+          : report.providerId === "fireworks"
+            ? "Fireworks API Spend"
+            : report.providerId === "vercel-ai-gateway"
+              ? "Vercel AI Gateway Credits"
+              : report.providerId === "moonshotai" || report.providerId === "moonshotai-cn"
+                ? `${report.providerName} Balance`
+                : report.providerId === "minimax" || report.providerId === "minimax-cn"
+                  ? report.source === "minimax-account-balance"
+                    ? `${report.providerName} API Balance`
+                    : `${report.providerName} Token Plan`
+                  : report.source === "openai-chatgpt-auth"
+                    ? `${report.providerName} ChatGPT Plan Status`
+                    : `${report.providerName} Usage`;
   const lines = [`${title} · ${stateLabel}`];
   if (report.accountLabel) lines.push(`Account: ${report.accountLabel}`);
   lines.push(`Semantics: ${report.semantics.label}`, "");
 
   if (report.source === "openai-chatgpt-companion") formatOpenAICompanionReport(lines, report);
+  else if (report.providerId === "anthropic") formatAnthropicReport(lines, report);
   else if (report.providerId === "baseten") formatBasetenReport(lines, report);
   else if (report.providerId === "openai-codex") formatCodexReport(lines, report);
   else if (report.providerId === "deepseek") formatDeepSeekReport(lines, report);
@@ -50,7 +53,8 @@ export function formatUsageReport(report: UsageReport, displayState: UsageDispla
     formatMoonshotReport(lines, report);
   } else if (report.providerId === "minimax" || report.providerId === "minimax-cn") {
     formatMiniMaxReport(lines, report);
-  } else if (report.providerId === "xai") formatXaiReport(lines, report);
+  } else if (report.providerId === "mistral") formatMistralReport(lines, report);
+  else if (report.providerId === "xai") formatXaiReport(lines, report);
   else if (report.providerId === "zai" || report.providerId === "zai-coding-cn") {
     formatZaiReport(lines, report);
   } else formatGenericReport(lines, report);
@@ -123,6 +127,10 @@ function formatStatusline(
       });
     return `chatgpt plan ${windows.join(" ")}`;
   }
+  if (report.providerId === "anthropic") {
+    const remaining = formatAnthropicMoney(report.metrics.find((metric) => metric.id === "extra-usage-remaining"));
+    return remaining ? `anthropic ${remaining} left` : undefined;
+  }
   if (report.providerId === "baseten") return formatBasetenStatusline(report);
   if (report.providerId === "openai-codex") {
     return formatCodexStatusline(
@@ -145,6 +153,7 @@ function formatStatusline(
     const total = report.metrics.find((metric) => metric.id === "usage-total");
     if (typeof total?.value === "number") return `openrouter ${formatUsd(total.value)} used`;
   }
+  if (report.providerId === "mistral") return formatMistralStatusline(report);
   if (report.providerId === "opencode-go") return formatOpenCodeZenStatusline(report, countdown);
   if (report.providerId === "command-code") return formatCommandCodeStatusline(report, countdown);
   if (report.providerId === "kimi-coding") return formatKimiCodingStatusline(report, countdown);
@@ -177,6 +186,30 @@ export function formatProviderStates(states: readonly ProviderUsageState[]): str
       return `${state.providerName} · ${label}\n${status}: ${state.message}`;
     })
     .join("\n\n");
+}
+
+function formatAnthropicReport(lines: string[], report: UsageReport): void {
+  for (const [id, label] of [
+    ["extra-usage-used", "Used this month"],
+    ["extra-usage-limit", "Monthly limit"],
+    ["extra-usage-remaining", "Remaining"],
+  ]) {
+    const value = formatAnthropicMoney(report.metrics.find((metric) => metric.id === id));
+    if (value) lines.push(`${`${label}:`.padEnd(VALUE_COLUMN)}${value}`);
+  }
+}
+
+function formatAnthropicMoney(metric: UsageReport["metrics"][number] | undefined): string | undefined {
+  if (
+    metric?.unit !== "currency" ||
+    typeof metric.value !== "string" ||
+    metric.value !== metric.value.trim() ||
+    !/^\d+(?:\.\d+)?$/u.test(metric.value) ||
+    metric.currency?.length !== 3 ||
+    !/^[A-Z]{3}$/u.test(metric.currency)
+  )
+    return undefined;
+  return metric.currency === "USD" ? `$${metric.value}` : `${metric.currency} ${metric.value}`;
 }
 
 function formatBasetenReport(lines: string[], report: UsageReport): void {
@@ -369,6 +402,40 @@ function formatCommandCodeReport(lines: string[], report: UsageReport): void {
   for (const metric of report.metrics) {
     lines.push(`${`${metric.label}:`.padEnd(VALUE_COLUMN)}${formatMetricValue(metric.value, metric.unit)}`);
   }
+}
+
+function formatMistralReport(lines: string[], report: UsageReport): void {
+  for (const bucket of report.buckets) {
+    const reset = bucket.resetsAt ? ` (resets ${formatReset(bucket.resetsAt)})` : "";
+    const remaining = bucket.remaining === undefined ? undefined : Math.round(clampPercent(bucket.remaining));
+    const used = bucket.used === undefined ? undefined : Math.round(clampPercent(bucket.used));
+    const value =
+      used === undefined || remaining === undefined
+        ? "unavailable"
+        : `${String(used)}% used \u00b7 ${String(remaining)}% left`;
+    lines.push(`${`${bucket.label}:`.padEnd(VALUE_COLUMN)}${value}${reset}`);
+  }
+  for (const metric of report.metrics) {
+    lines.push(`${`${metric.label}:`.padEnd(VALUE_COLUMN)}${formatMetricValue(metric.value, metric.unit)}`);
+  }
+}
+
+function formatMistralStatusline(report: UsageReport): string | undefined {
+  const parts: string[] = [];
+  for (const [id, label] of [
+    ["vibe-allowance", "vibe"],
+    ["api-allowance", "api"],
+  ] as const) {
+    const bucket = report.buckets.find((candidate) => candidate.id === id);
+    if (bucket?.remaining === undefined) continue;
+    const remaining = Math.round(clampPercent(bucket.remaining));
+    parts.push(report.buckets.length > 1 ? `${label} ${String(remaining)}%` : `${String(remaining)}%`);
+  }
+  if (parts.length === 0) {
+    const plan = report.metrics.find((metric) => metric.id === "plan");
+    return plan === undefined ? undefined : `mistral ${String(plan.value)}`;
+  }
+  return `mistral ${parts.join(" \u00b7 ")}`;
 }
 
 function formatCommandCodeStatusline(report: UsageReport, countdown: StatusCountdown): string | undefined {

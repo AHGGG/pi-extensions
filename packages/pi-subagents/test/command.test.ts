@@ -2,8 +2,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
+import {
+  type Component,
+  getKeybindings,
+  KeybindingsManager,
+  setKeybindings,
+  TUI_KEYBINDINGS,
+  type TuiMouseEvent,
+} from "@earendil-works/pi-tui";
 import { createTuiHarness } from "@narumitw/pi-tui-kit/testing";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { createMockContext, createMockPi } from "../../../test/support.js";
@@ -21,6 +29,7 @@ const sessions: { mock: Mock; context: Context }[] = [];
 beforeEach(async () => {
   directory = await fs.mkdtemp(join(tmpdir(), "pi-subagents-command-"));
   vi.stubEnv("PI_CODING_AGENT_DIR", directory);
+  vi.stubEnv("PI_SUBAGENT_DEPTH", "0");
   vi.resetModules();
   const { initTheme } = await import("@earendil-works/pi-coding-agent");
   initTheme("dark");
@@ -113,26 +122,88 @@ test("main-menu and direct settings routes share one screen and apply durable ch
   assert.deepEqual(tui.render(), directFrame);
   tui.press("tui.select.down");
   tui.press("tui.select.confirm");
-  await vi.waitFor(() => assert.equal(store.settings.showJobId, false));
+  await vi.waitFor(() => assert.equal(store.settings.showJobId, true));
   const changed = tui.render().join("\n");
-  assert.match(changed, /Show job ID\s+false/u);
+  assert.match(changed, /Show job ID\s+true/u);
   assert.equal(tui.openCount, 3, "saving must not reopen the settings screen");
   tui.press("ctrl+c");
   await main;
-  assert.equal(store.settings.showJobId, false);
-  assert.deepEqual(JSON.parse(await fs.readFile(store.userPath, "utf8")), { showJobId: false });
+  assert.equal(store.settings.showJobId, true);
+  assert.deepEqual(JSON.parse(await fs.readFile(store.userPath, "utf8")), { showJobId: true });
+});
+
+test("Settings previews display changes with sample jobs even when no jobs are active", async () => {
+  const tui = createTuiHarness({ width: 80, rows: 24 });
+  const { mock, context, store, children } = await setup({ mode: "tui", custom: tui.custom });
+  const failedSave = deferred();
+  vi.spyOn(store, "save").mockImplementationOnce(async () => {
+    await failedSave.promise;
+    throw new Error("settings unavailable");
+  });
+  const command = invoke(mock, context, "settings");
+  const frame = () => tui.render().map(stripVTControlCharacters).join("\n");
+  try {
+    await tui.waitForOpen();
+    assert.match(frame(), /Preview · sample jobs\n.*Subagents · 1 running · 1 queued/u);
+    assert.match(frame(), /▶ Review release notes · 12s \/ 1m/u);
+    assert.doesNotMatch(frame(), /job_example_1|tools: read/u);
+    await choose(tui, "Show job ID");
+    assert.match(frame(), /▶ job_example_1 · Review release notes/u);
+    failedSave.resolve();
+    await tui.waitForPending();
+    assert.doesNotMatch(frame(), /job_example_1/u);
+    assert.match(context.notifications.at(-1)?.message ?? "", /settings unavailable/u);
+    await choose(tui, "Show job ID");
+    await tui.waitForPending();
+    assert.match(frame(), /▶ job_example_1 · Review release notes/u);
+    await choose(tui, "Show tools");
+    await tui.waitForPending();
+    assert.match(frame(), /tools: read, grep/u);
+    await choose(tui, "Show timing");
+    await tui.waitForPending();
+    assert.doesNotMatch(frame(), /12s/u);
+    await choose(tui, "Status view");
+    await choose(tui, "Counts only");
+    assert.match(frame(), /Status view\s+Counts only/u);
+    assert.match(frame(), /Preview · sample jobs\n.*Subagents · 1 running · 1 queued/u);
+    assert.doesNotMatch(frame(), /Review release notes/u);
+    await choose(tui, "Status view");
+    await choose(tui, "Hidden");
+    assert.match(frame(), /Preview · sample jobs\nStatus hidden for this session/u);
+    await choose(tui, "Show widget");
+    await tui.waitForPending();
+    assert.match(frame(), /Preview · sample jobs\nHidden by Show widget/u);
+    assert.equal(context.widgets.get(SUBAGENT_WIDGET_KEY), undefined);
+    assert.deepEqual(children, []);
+    assert.deepEqual(JSON.parse(await fs.readFile(store.userPath, "utf8")), {
+      showWidget: false,
+      showJobId: true,
+      showTools: true,
+      showTiming: false,
+    });
+  } finally {
+    failedSave.resolve();
+    tui.press("ctrl+c");
+    await command;
+    tui.dispose();
+  }
 });
 
 test("reloads manual user preferences and leaves model-visible tools unchanged", async () => {
   const { mock, context, store } = await setup({ mode: "tui" });
   const definitions = JSON.stringify(mock.tools);
   await spawnJob(mock, context);
-  assert.match(widgetText(context), /job_.*tools: read/u);
+  assert.match(widgetText(context), /Run test task/u);
+  assert.doesNotMatch(widgetText(context), /job_|tools:/u);
+  await fs.writeFile(store.userPath, JSON.stringify({ showJobId: true, showTools: true, showTiming: true }));
+  await emit(mock, "session_start", context.ctx);
+  await spawnJob(mock, context);
+  assert.match(widgetText(context), /job_.*Run test task.*tools: read/u);
   await fs.writeFile(store.userPath, JSON.stringify({ showJobId: false, showTools: false, showTiming: false }));
   await emit(mock, "session_start", context.ctx);
   await spawnJob(mock, context);
-  assert.match(widgetText(context), /▶|○/u);
-  assert.doesNotMatch(widgetText(context), /job_|tools:|no timeout/u);
+  assert.match(widgetText(context), /Run test task/u);
+  assert.doesNotMatch(widgetText(context), /job_|tools:| · \d+(?:\.\d+)?s/u);
   assert.equal(JSON.stringify(mock.tools), definitions);
   assert.equal(mock.sentUserMessages.length, 0);
 });
@@ -219,14 +290,280 @@ test("blocks duplicate screens and loading or stale command contexts", async () 
   await start;
 });
 
+test("public hooks compact on consumed user messages, not input attempts or other roles", async () => {
+  const tui = createTuiHarness();
+  const { mock, context } = await setup({ mode: "tui", custom: tui.custom });
+  await spawnJob(mock, context);
+  const definitions = JSON.stringify(mock.tools);
+  await armTrigger(mock, context, tui, "On next message");
+  for (const role of ["assistant", "custom", "toolResult"]) {
+    await emit(mock, "message_start", context.ctx, { message: { role } });
+  }
+  await emit(mock, "input", context.ctx, { text: "handled, rejected, or queued input" });
+  await emit(mock, "agent_end", context.ctx);
+  await emit(mock, "message_end", context.ctx, { message: { role: "assistant" } });
+  assert.match(widgetText(context), /Run test task/u);
+  await emit(mock, "agent_start", context.ctx);
+  await emit(mock, "message_start", context.ctx, {
+    message: { role: "user", content: "extension-generated or consumed queue" },
+  });
+  assert.match(widgetText(context), /1 running · 0 queued/u);
+  assert.doesNotMatch(widgetText(context), /Run test task/u);
+  assert.equal(JSON.stringify(mock.tools), definitions);
+  assert.deepEqual(mock.sentMessages, []);
+  assert.deepEqual(mock.sentUserMessages, []);
+});
+
+test("public settled hooks group retries and queued continuations and require an eligible turn", async () => {
+  const tui = createTuiHarness();
+  const { mock, context } = await setup({ mode: "tui", custom: tui.custom });
+  await spawnJob(mock, context);
+  await emit(mock, "agent_start", context.ctx);
+  await armTrigger(mock, context, tui, "After next reply");
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+  await emit(mock, "agent_settled", context.ctx, { aborted: false });
+  assert.match(widgetText(context), /Run test task/u, "the arming cycle is excluded");
+  await emit(mock, "agent_start", context.ctx);
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  await emit(mock, "turn_end", context.ctx, { message: { role: "toolResult", stopReason: "stop" } });
+  await emit(mock, "agent_settled", context.ctx, { aborted: false });
+  assert.match(widgetText(context), /Run test task/u, "a non-assistant turn cannot establish eligibility");
+  await emit(mock, "agent_start", context.ctx);
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "error" } });
+  await emit(mock, "agent_end", context.ctx);
+  await emit(mock, "agent_start", context.ctx); // Automatic retry, still one cycle.
+  await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "toolUse" } });
+  await emit(mock, "agent_end", context.ctx);
+  await emit(mock, "agent_start", context.ctx); // Queued follow-up / continuation.
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+  assert.match(widgetText(context), /Run test task/u);
+  await emit(mock, "agent_settled", context.ctx, { aborted: false });
+  assert.doesNotMatch(widgetText(context), /Run test task/u);
+});
+
+test("menu arming excludes run preparation before the public agent_start hook", async () => {
+  const tui = createTuiHarness();
+  let idle = true;
+  const { mock, context } = await setup({ mode: "tui", custom: tui.custom, isIdle: () => idle });
+  await spawnJob(mock, context);
+  idle = false; // A later preparation handler is still waiting; no agent_start exists yet.
+  await emit(mock, "before_agent_start", context.ctx);
+  await armTrigger(mock, context, tui, "After next reply");
+  await emit(mock, "agent_start", context.ctx);
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+  idle = true;
+  await emit(mock, "agent_settled", context.ctx, { aborted: false });
+  assert.match(widgetText(context), /Run test task/u);
+  await emit(mock, "agent_start", context.ctx);
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+  await emit(mock, "agent_settled", context.ctx, { aborted: false });
+  assert.doesNotMatch(widgetText(context), /Run test task/u);
+});
+
+test("async settings initialization excludes an already-busy cycle even when its start hook was missed", async () => {
+  const tui = createTuiHarness();
+  let idle = true;
+  const { mock, context, store } = await setup({ mode: "tui", custom: tui.custom, isIdle: () => idle });
+  const entered = deferred();
+  const release = deferred();
+  const load = store.load.bind(store);
+  vi.spyOn(store, "load").mockImplementation(async () => {
+    entered.resolve();
+    await release.promise;
+    return load();
+  });
+  const loading = emit(mock, "session_start", context.ctx);
+  await entered.promise;
+  idle = false;
+  await emit(mock, "agent_start", context.ctx);
+  release.resolve();
+  await loading;
+  await spawnJob(mock, context);
+  await armTrigger(mock, context, tui, "After next reply");
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+  await emit(mock, "agent_settled", context.ctx, { aborted: false });
+  assert.match(widgetText(context), /Run test task/u);
+  await emit(mock, "agent_start", context.ctx);
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+  idle = true;
+  await emit(mock, "agent_settled", context.ctx, { aborted: false });
+  assert.doesNotMatch(widgetText(context), /Run test task/u);
+});
+
+test.each([false, true])(
+  "tree navigation with summary=%s does not exclude the first future cycle",
+  async (summarize) => {
+    const tui = createTuiHarness();
+    let idle = true;
+    const { mock, context, children } = await setup({ mode: "tui", custom: tui.custom, isIdle: () => idle });
+    await spawnJob(mock, context);
+    idle = false;
+    await emit(mock, "session_before_tree", context.ctx, {
+      preparation: { userWantsSummary: summarize },
+      signal: new AbortController().signal,
+    });
+    await emit(mock, "session_tree", context.ctx);
+    idle = true; // Navigation clears its controller without agent_settled.
+    await armTrigger(mock, context, tui, "After next reply");
+    await emit(mock, "agent_start", context.ctx);
+    await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+    await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+    await emit(mock, "agent_settled", context.ctx, { aborted: false });
+    assert.doesNotMatch(widgetText(context), /Run test task/u);
+    assert.equal(children[0]?.signal.aborted, false);
+  },
+);
+
+for (const reason of ["threshold", "overflow"] as const) {
+  for (const willRetry of [false, true]) {
+    test(`${reason} retry=${willRetry} is real preparation before agent_start`, async () => {
+      const tui = createTuiHarness();
+      let idle = true;
+      const { mock, context } = await setup({ mode: "tui", custom: tui.custom, isIdle: () => idle });
+      await spawnJob(mock, context);
+      idle = false;
+      await emit(mock, "session_before_compact", context.ctx, { reason, willRetry });
+      await armTrigger(mock, context, tui, "After next reply");
+      await emit(mock, "session_compact", context.ctx, { reason, willRetry });
+      await emit(mock, "before_agent_start", context.ctx);
+      await emit(mock, "agent_start", context.ctx);
+      await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+      await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+      idle = true;
+      await emit(mock, "agent_settled", context.ctx, { aborted: false });
+      assert.match(widgetText(context), /Run test task/u);
+      idle = false;
+      await emit(mock, "before_agent_start", context.ctx);
+      await emit(mock, "agent_start", context.ctx);
+      await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+      await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+      idle = true;
+      await emit(mock, "agent_settled", context.ctx, { aborted: false });
+      assert.doesNotMatch(widgetText(context), /Run test task/u);
+    });
+  }
+}
+
+for (const operation of ["session_before_tree", "session_before_compact"] as const) {
+  test(`arming during canceled ${operation} permits the next idle user prompt`, async () => {
+    const tui = createTuiHarness();
+    let idle = true;
+    const { mock, context } = await setup({ mode: "tui", custom: tui.custom, isIdle: () => idle });
+    await spawnJob(mock, context);
+    idle = false;
+    await emit(mock, operation, context.ctx, { reason: "manual", signal: new AbortController().signal });
+    await armTrigger(mock, context, tui, "After next reply");
+    // Native user prompts expose idle through input before starting a run.
+    // This resets tracking without counting the input as accepted user activity.
+    idle = true;
+    await emit(mock, "input", context.ctx, { source: "interactive", text: "Next user prompt" });
+    idle = false;
+    await emit(mock, "before_agent_start", context.ctx);
+    await emit(mock, "agent_start", context.ctx);
+    await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+    await emit(mock, "turn_end", context.ctx, { message: { role: "assistant", stopReason: "stop" } });
+    idle = true;
+    await emit(mock, "agent_settled", context.ctx, { aborted: false });
+    assert.doesNotMatch(widgetText(context), /Run test task/u);
+  });
+}
+
+test("existing keyboard view controls restore disclosure without changing settings or jobs", async () => {
+  const keybindings = new KeybindingsManager(TUI_KEYBINDINGS, {
+    "tui.select.down": "ctrl+n",
+    "tui.select.confirm": "ctrl+y",
+    "tui.select.cancel": "ctrl+x",
+  });
+  const tui = createTuiHarness({ keybindings });
+  const { mock, context, children, store } = await setup({ mode: "tui", custom: tui.custom });
+  await spawnJob(mock, context);
+  const settings = { ...store.settings };
+  collapseWidget(context);
+  assert.match(widgetText(context), /^─ ▸ Subagents · 1 running · 0 queued ─+$/u);
+  const original = getKeybindings();
+  setKeybindings(keybindings);
+  const menu = invoke(mock, context, "");
+  try {
+    await tui.waitForOpen();
+    const keys = ["\u000e", "\u0019"] as const;
+    assert.doesNotMatch(tui.render().join("\n"), /Widget view/u);
+    await choose(tui, "Settings", keys);
+    await choose(tui, "Status view", keys);
+    await choose(tui, "Job rows", keys);
+    assert.match(widgetText(context), /Run test task/u);
+    assert.match(widgetText(context), /^─ ▾ Subagents /u);
+    assert.deepEqual(store.settings, settings);
+    await assert.rejects(fs.readFile(store.userPath), { code: "ENOENT" });
+    assert.equal(children[0]?.signal.aborted, false);
+    assert.deepEqual(mock.sentMessages, []);
+  } finally {
+    tui.press("ctrl+c");
+    await menu;
+    setKeybindings(original);
+    tui.dispose();
+  }
+});
+
+test("tree navigation closes the old menu and resets presentation without cancelling jobs", async () => {
+  const tui = createTuiHarness();
+  const { mock, context, children } = await setup({ mode: "tui", custom: tui.custom });
+  await spawnJob(mock, context);
+  await armTrigger(mock, context, tui, "On next message");
+  const old = collapseWidget(context);
+  assert.match(widgetText(context), /^─ ▸ Subagents · 1 running · 0 queued ─+$/u);
+  const menu = invoke(mock, context, "");
+  await tui.waitForOpen();
+  await emit(mock, "session_tree", context.ctx);
+  await menu;
+  await emit(mock, "message_start", context.ctx, { message: { role: "user" } });
+  assert.equal(tui.isOpen, false);
+  assert.match(widgetText(context), /Run test task/u);
+  assert.match(widgetText(context), /^─ ▾ Subagents /u);
+  assert.deepEqual(old.render(200), []);
+  assert.equal(children[0]?.signal.aborted, false);
+  assert.deepEqual(mock.sentMessages, []);
+});
+
+async function armTrigger(mock: Mock, context: Context, tui: ReturnType<typeof createTuiHarness>, label: string) {
+  const command = invoke(mock, context, "settings");
+  await tui.waitForOpen();
+  await choose(tui, "Switch to counts");
+  await choose(tui, label);
+  tui.press("ctrl+c");
+  await command;
+}
+
+async function choose(
+  tui: ReturnType<typeof createTuiHarness>,
+  label: string,
+  [down, confirm]: readonly [string, string] = ["\u001b[B", "\r"],
+) {
+  for (let index = 0; index < 20; index++) {
+    if (tui.render().some((line) => stripVTControlCharacters(line).includes(`→ ${label}`))) {
+      tui.send(confirm);
+      await tui.waitForOpen();
+      return;
+    }
+    tui.send(down);
+  }
+  throw new Error(`Menu item not found: ${label}`);
+}
+
 test("reports ignored invalid settings without replacing the file", async () => {
   const { mock, context, store } = await setup({ mode: "rpc" });
-  const bytes = '{"showWidget":"wrong","showTools":false,"future":123}';
+  const bytes = '{"showWidget":"wrong","showTools":true,"future":123}';
   await fs.writeFile(store.userPath, bytes);
   await emit(mock, "session_start", context.ctx);
   assert.match(context.notifications.at(-1)?.message ?? "", /Ignored invalid.*showWidget/u);
   assert.equal(store.settings.showWidget, true);
-  assert.equal(store.settings.showTools, false);
+  assert.equal(store.settings.showTools, true);
   assert.equal(await fs.readFile(store.userPath, "utf8"), bytes);
 });
 
@@ -254,8 +591,8 @@ async function setup(overrides: Record<string, unknown> = {}) {
   return { mock, context, store, children };
 }
 
-async function emit(mock: Mock, name: string, ctx: unknown) {
-  for (const handler of mock.events.get(name) ?? []) await handler({}, ctx);
+async function emit(mock: Mock, name: string, ctx: unknown, event: unknown = {}) {
+  for (const handler of mock.events.get(name) ?? []) await handler(event, ctx);
 }
 
 async function invoke(mock: Mock, context: Context, route: string) {
@@ -270,14 +607,47 @@ async function spawnJob(mock: Mock, context: Context) {
   const ctx = context.ctx as unknown as ExtensionContext;
   ctx.modelRegistry.getProviderAuthStatus = () => ({ configured: true, source: "environment" });
   ctx.modelRegistry.getRegisteredProviderIds = () => [];
+  ctx.modelRegistry.find = (provider, id) =>
+    ctx.model?.provider === provider && ctx.model.id === id ? ctx.model : undefined;
   await tool.execute("spawn", { task: "Run test task", tools: ["read"] }, undefined, undefined, ctx);
 }
 
+const widgetComponents = new WeakMap<object, Component>();
 function widgetText(context: Context) {
   const factory = context.widgets.get(SUBAGENT_WIDGET_KEY) as (tui: unknown, theme: Theme) => Component;
-  return factory({}, { fg: (_role: string, text: string) => text } as Theme)
-    .render(200)
-    .join("\n");
+  let component = widgetComponents.get(factory);
+  if (!component) {
+    component = factory({ terminal: { rows: 36 }, requestRender() {} }, (context.ctx as ExtensionContext).ui.theme);
+    widgetComponents.set(factory, component);
+  }
+  return component.render(200).join("\n");
+}
+
+function collapseWidget(context: Context): Component {
+  widgetText(context);
+  const factory = context.widgets.get(SUBAGENT_WIDGET_KEY);
+  assert.equal(typeof factory, "function");
+  const component = widgetComponents.get(factory as object);
+  assert.ok(component);
+  const height = component.render(200).length;
+  const y = height - 1;
+  const event: TuiMouseEvent = {
+    type: "press",
+    button: "left",
+    x: 199,
+    y,
+    screenX: 199,
+    screenY: y,
+    width: 200,
+    height,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  };
+  component.handleMouse?.(event);
+  component.handleMouse?.({ ...event, type: "release" });
+  assert.deepEqual(component.handleMouse?.({ ...event, type: "click" }), { handled: true, render: true });
+  return component;
 }
 
 function deferred() {

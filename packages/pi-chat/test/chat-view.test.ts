@@ -4,8 +4,9 @@ import { test } from "vitest";
 import type { ChatSnapshot } from "../src/chat-session.js";
 import { ChatView } from "../src/chat-view.js";
 import { createPrivateRoom } from "../src/protocol.js";
+import type { WidgetMode } from "../src/settings.js";
 import { sanitizeChatText, sanitizeSingleLine } from "../src/text.js";
-import { renderChatWidget } from "../src/widget.js";
+import { createChatWidget } from "../src/widget.js";
 
 const room = createPrivateRoom(Buffer.alloc(32, 4));
 
@@ -28,6 +29,15 @@ const theme = {
   fg: (_color: string, text: string) => text,
   bold: (text: string) => text,
 };
+
+function renderChatWidget(state: ChatSnapshot, mode: WidgetMode, width: number, callbackTheme: unknown, rows = 24) {
+  return createChatWidget({
+    theme: callbackTheme as never,
+    getSnapshot: () => state,
+    getMode: () => mode,
+    getTerminalRows: () => rows,
+  }).render(width);
+}
 
 test("sanitizes terminal and bidi controls before line handling", () => {
   const hostile = "safe\u001b]8;;https://evil\u0007link\u001b]8;;\u0007\nred\u001b[31m!\u202e";
@@ -55,9 +65,12 @@ test("privacy-safe widget hides message text by default and bounds every line", 
       },
     ],
   });
-  const count = renderChatWidget(state, "count", 28, theme as never);
+  const count = renderChatWidget(state, "count", 80, theme as never);
   assert.equal(count.join("\n").includes("private message"), false);
-  assert.match(count.join("\n"), /2 unread/u);
+  assert.match(count[0] ?? "", /Chat · private .* · 2 unread/u);
+  assert.equal(count[1], "1 active · 1 direct neighbor");
+  assert.equal(count[2], "/chat to open");
+  assert.ok(renderChatWidget(state, "count", 28, theme as never).every((line) => visibleWidth(line) <= 28));
   const latest = renderChatWidget(state, "latest", 28, theme as never);
   assert.match(latest.join("\n"), /private message/u);
   assert.equal(
@@ -92,7 +105,9 @@ test("room dock keeps status, bounded recent messages, and the real input target
     transcript,
   });
   const wide = renderDock(state, 64, 30);
-  assert.match(wide[0] ?? "", /ROOM.*private/u);
+  assert.match(wide[0] ?? "", /^─ ▾ Chat · private /u);
+  assert.equal(wide[1], "1 active · 1 direct neighbor");
+  assert.doesNotMatch(wide.join("\n"), /ROOM /u);
   assert.doesNotMatch(wide.join("\n"), /old/u);
   assert.match(wide.join("\n"), /one/u);
   assert.match(wide.join("\n"), /three/u);
@@ -106,7 +121,8 @@ test("room dock keeps status, bounded recent messages, and the real input target
     true,
   );
   const low = renderDock(state, 20, 8);
-  assert.equal(low.length <= 3, true);
+  assert.equal(low.length <= 4, true);
+  assert.doesNotMatch(low.join("\n"), /one|two|three/u);
   assert.equal(
     low.every((line) => visibleWidth(line) <= 20),
     true,
@@ -126,7 +142,7 @@ test("room dock keeps status, bounded recent messages, and the real input target
 test("room dock distinguishes joining, waiting, and degraded partial connectivity", () => {
   const joining = renderChatWidget(snapshot({ state: "connecting" }), "dock" as never, 48, theme as never);
   assert.match(joining.join("\n"), /joining/u);
-  const waiting = renderChatWidget(snapshot(), "dock" as never, 48, theme as never);
+  const waiting = renderChatWidget(snapshot(), "dock" as never, 80, theme as never);
   assert.match(waiting.join("\n"), /waiting for neighbors/u);
   const degraded = renderChatWidget(
     snapshot({

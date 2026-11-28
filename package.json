@@ -5,7 +5,6 @@
   "description": "Monorepo for @narumitw pi extension packages.",
   "type": "module",
   "workspaces": [
-    "packages/pi-tui-kit",
     "packages/*"
   ],
   "pi": {
@@ -17,21 +16,23 @@
       "./packages/pi-cache-hit-monitor/src/index.ts",
       "./packages/pi-caffeinate/src/index.ts",
       "./packages/pi-chat/src/index.ts",
+      "./packages/pi-chrome-devtools/src/index.ts",
       "./packages/pi-codex-compact/src/index.ts",
       "./packages/pi-codex-imagegen/src/index.ts",
       "./packages/pi-context-management/src/index.ts",
       "./packages/pi-dotenv/src/index.ts",
-      "./packages/pi-file-context/src/index.ts",
+      "./packages/pi-files/src/index.ts",
+      "./packages/pi-firecrawl/src/index.ts",
       "./packages/pi-fleet/src/index.ts",
       "./packages/pi-github-pr/src/index.ts",
       "./packages/pi-goal/src/index.ts",
-      "./packages/pi-herdr/src/index.ts",
+      "./packages/pi-illustrate/src/index.ts",
+      "./packages/pi-inline/src/index.ts",
       "./packages/pi-inspect/src/index.ts",
-      "./packages/pi-typesafe-search/src/index.ts",
-      "./packages/pi-langfuse/src/index.ts",
       "./packages/pi-lsp/src/index.ts",
       "./packages/pi-notes/src/index.ts",
       "./packages/pi-notify/src/index.ts",
+      "./packages/pi-otel/src/index.ts",
       "./packages/pi-plan-mode/src/index.ts",
       "./packages/pi-recall/src/index.ts",
       "./packages/pi-stamp/src/index.ts",
@@ -42,21 +43,17 @@
       "./packages/pi-ticker/src/index.ts",
       "./packages/pi-progress/src/index.ts",
       "./packages/pi-tool/src/index.ts",
-      "./packages/pi-typesafe/src/index.ts",
-      "./packages/pi-typesafe-compact/src/index.ts",
       "./packages/pi-usage/src/index.ts",
       "./packages/pi-worktree/src/index.ts"
     ],
     "skills": [
-      "./packages/pi-herdr/skills",
       "./packages/pi-starship/skills",
-      "./packages/pi-sync/skills",
-      "./packages/pi-typesafe/skills"
+      "./packages/pi-sync/skills"
     ]
   },
   "scripts": {
     "dev": "npm install && npm run build && PI_TIMING=1 PI_CODING_AGENT_DIR=.pi/agent pi",
-    "build": "npm --workspaces --if-present run build",
+    "build": "node ./scripts/run-builds.mjs",
     "format": "biome format --write .",
     "lint": "biome lint .",
     "typecheck": "node ./scripts/run-typechecks.mjs",
@@ -64,6 +61,7 @@
     "check": "npm run build && node ./scripts/run-checks.mjs",
     "check:biome": "biome check . --error-on-warnings",
     "check:boundaries": "node ./scripts/check-extension-boundaries.mjs",
+    "check:dependencies": "node ./scripts/check-dependencies.mjs",
     "prepare": "node scripts/prepare.mjs",
     "benchmark:codex-compact": "node ./packages/pi-codex-compact/benchmark/run.mjs",
     "benchmark:extension-startup": "node ./scripts/benchmark-extension-startup.mjs",
@@ -83,34 +81,37 @@
     "changeset": "changeset",
     "changeset:status": "changeset status --verbose",
     "version-packages": "changeset version && npm install --package-lock-only --ignore-scripts",
-    "publish-packages": "changeset publish",
-    "publish-packages:sequential": "node ./scripts/publish-packages-sequentially.mjs"
+    "publish-packages": "node ./.github/scripts/publish-packed-packages.mjs",
+    "publish-packages:sequential": "node ./.github/scripts/publish-packages-sequentially.mjs"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.5.15",
+    "@babel/parser": "8.1.3",
+    "@biomejs/biome": "2.6.9",
     "@changesets/cli": "3.0.3",
-    "@earendil-works/chord": "1.3.0",
-    "@earendil-works/pi-agent-core": "1.3.0",
-    "@earendil-works/pi-ai": "1.3.0",
-    "@earendil-works/pi-coding-agent": "1.3.0",
-    "@earendil-works/pi-durable": "1.3.0",
-    "@earendil-works/pi-server": "1.1.0",
-    "@earendil-works/pi-tui": "1.3.0",
-    "@types/node": "^26.6.5",
+    "@csstools/css-tokenizer": "4.0.3",
+    "@earendil-works/chord": "1.6.0",
+    "@earendil-works/pi-agent-core": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@earendil-works/pi-durable": "1.6.0",
+    "@earendil-works/pi-tui": "1.6.0",
+    "@types/node": "^26.6.10",
     "@types/semver": "^7.8.0",
-    "concurrently": "^10.0.6",
-    "esbuild": "0.28.2",
-    "husky": "9.1.7",
+    "concurrently": "^10.0.7",
     "npm-check-updates": "23.1.1",
-    "semver": "7.8.5",
-    "typebox": "^1.4.2",
+    "semver": "7.8.6",
+    "tsc-rs": "0.8.0",
+    "typebox": "^1.4.7",
     "typescript": "^7.0.2",
-    "vitest": "^5.0.5"
+    "vitest": "^5.1.1"
   },
   "overrides": {
     "agentfs-sdk": {
-      "@tursodatabase/database": "0.8.3",
-      "@tursodatabase/database-common": "0.8.3"
+      "@tursodatabase/database": "0.8.4",
+      "@tursodatabase/database-common": "0.8.4"
     },
     "brace-expansion": "5.0.12",
     "just-bash": {
@@ -118,10 +119,13 @@
       "sprintf-js": "npm:@lvcabral/sprintf@1.2.2"
     },
     "node-domexception": "npm:@profoundlogic/node-domexception@1.0.2",
-    "protobufjs": "7.6.5"
+    "protobufjs@7": "7.6.5",
+    "undici@7": "7.30.1",
+    "undici@8": "8.12.4"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
+    "tsc-rs@0.8.0": true,
     "@google/genai": false,
     "protobufjs": false,
     "fsevents": false,

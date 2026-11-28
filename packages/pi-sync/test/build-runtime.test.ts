@@ -1,33 +1,29 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { stopDaemon } from "@narumitw/pi-sync-daemon";
 import { afterAll, describe, test } from "vitest";
 import {
   type BuildMetadata,
   listFiles,
   registerRuntimeBuilderContract,
 } from "../../../test/runtime-builder-contract.js";
-import { createMockContext } from "../../../test/support.js";
+import { bindMockToolLoadout, createMockContext } from "../../../test/support.js";
+import { adoptFixtureRoot } from "./daemon-test-helpers.js";
 import { v3WebDavSettings } from "./helpers.js";
 import { deferred } from "./startup-check-helpers.js";
 
 const { packageRoot, loadBuilder } = registerRuntimeBuilderContract({
   packageId: "pi-sync",
   forbiddenEagerInputs: [
-    "src/sync/continuous-sync.ts",
-    "src/sync/continuous-record.ts",
-    "src/sync/continuous-lease.ts",
-    "src/sync/continuous-watch.ts",
-    "src/sync/agent-runner.ts",
-    "src/sync/agent-plan.ts",
-    "src/sync/agent-candidate.ts",
-    "src/sync/agent-store.ts",
+    "src/commands/command-handler.ts",
+    "src/commands/command-execution.ts",
     "src/sync/setup-switch.ts",
     "src/sync/sync-operations.ts",
-    "src/sync/sync-queries.ts",
     "src/sync/sync-inspection.ts",
-    "src/sync/sync-mutations.ts",
     "src/ui/manager-ui.ts",
     "src/ui/setup/setup-wizard.ts",
     "src/ui/setup/setup-switcher.ts",
@@ -37,12 +33,10 @@ const { packageRoot, loadBuilder } = registerRuntimeBuilderContract({
     "src/ui/manager-result-dispatcher.ts",
     "src/ui/file-selection.ts",
     "src/ui/remote-selection-ui.ts",
-    "src/backends/s3/s3-backend.ts",
-    "src/backends/webdav/webdav-backend.ts",
-    "src/backends/git/git-backend.ts",
   ],
   forbiddenEagerExternals: ["@narumitw/pi-tui-kit", "fast-xml-parser"],
   includeDynamicExternals: true,
+  additionalRuntimeDirectory: "daemon",
 });
 
 test("generated runtime preserves every first-use import boundary", async () => {
@@ -53,11 +47,11 @@ test("generated runtime preserves every first-use import boundary", async () => 
     const { eagerInputs } = builder.validateEagerGraph(metadata);
     assertSourceBoundaries(metadata);
     for (const lazyInput of [
+      "src/commands/command-handler.ts",
+      "src/commands/command-execution.ts",
       "src/sync/setup-switch.ts",
       "src/sync/sync-operations.ts",
-      "src/sync/sync-queries.ts",
       "src/sync/sync-inspection.ts",
-      "src/sync/sync-mutations.ts",
       "src/ui/manager-ui.ts",
       "src/ui/setup/setup-wizard.ts",
       "src/ui/setup/setup-switcher.ts",
@@ -67,9 +61,6 @@ test("generated runtime preserves every first-use import boundary", async () => 
       "src/ui/manager-result-dispatcher.ts",
       "src/ui/file-selection.ts",
       "src/ui/remote-selection-ui.ts",
-      "src/backends/s3/s3-backend.ts",
-      "src/backends/webdav/webdav-backend.ts",
-      "src/backends/git/git-backend.ts",
     ]) {
       assert.equal(
         [...eagerInputs].some((input) => input.endsWith(`/${lazyInput}`)),
@@ -77,7 +68,7 @@ test("generated runtime preserves every first-use import boundary", async () => 
         `${lazyInput} became eager`,
       );
     }
-    const protectedInput = "src/sync/sync-mutations.ts";
+    const protectedInput = "src/sync/sync-operations.ts";
     const missing = structuredClone(metadata);
     for (const output of Object.values(missing.outputs ?? {})) {
       if (output.inputs) delete output.inputs[protectedInput];
@@ -94,12 +85,10 @@ test("generated runtime preserves every first-use import boundary", async () => 
   }
 });
 
-test("generated runtime is mapped, external, self-contained, and loadable by Pi", async () => {
+test("generated runtime is mapped, external, and self-contained", async () => {
   const builder = await loadBuilder();
   const root = await mkdtemp(join(packageRoot, ".pi-sync-build-test-"));
-  const agentDir = join(root, "agent");
   const output = join(root, "dist");
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   try {
     const metadata = await builder.buildRuntime({ outputDirectory: output });
     const files = await listFiles(output);
@@ -119,17 +108,27 @@ test("generated runtime is mapped, external, self-contained, and loadable by Pi"
         assert.equal(input.includes("node_modules/"), false, `bundled package input: ${input}`);
       }
     }
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});
 
+test("Pi loads the built package and runs the generated recovery and setup routes", async () => {
+  const root = await mkdtemp(join(packageRoot, ".pi-sync-build-test-"));
+  const agentDir = join(root, "agent");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  try {
     await mkdir(agentDir, { recursive: true });
     process.env.PI_CODING_AGENT_DIR = agentDir;
     const loader = new DefaultResourceLoader({
       cwd: root,
       agentDir,
       settingsManager: SettingsManager.inMemory({}),
-      additionalExtensionPaths: [join(output, "index.ts")],
+      additionalExtensionPaths: [packageRoot],
     });
     await loader.reload();
     const loaded = loader.getExtensions();
+    bindMockToolLoadout(loaded.runtime);
     assert.deepEqual(loaded.errors, []);
     assert.equal(loaded.extensions.length, 1);
     const extension = loaded.extensions[0];
@@ -153,11 +152,36 @@ test("generated runtime is mapped, external, self-contained, and loadable by Pi"
       assert.equal(starts?.length, 1);
       assert.equal(shutdowns?.length, 1);
       statuses.set("unrelated", "keep");
+      const transaction = join(agentDir, "pi-sync/transactions/interrupted");
+      const target = join(agentDir, "AGENTS.md");
+      await mkdir(join(transaction, "before"), { recursive: true });
+      await writeFile(join(transaction, "before/0"), "original instructions");
+      await writeFile(target, "interrupted instructions");
+      await writeFile(
+        join(transaction, "journal.json"),
+        JSON.stringify({
+          version: 2,
+          root: agentDir,
+          entries: [
+            {
+              target,
+              backupName: "0",
+              kind: "file",
+              beforeImage: `file:${createHash("sha256").update("original instructions").digest("hex")}`,
+              afterImage: `file:${createHash("sha256").update("interrupted instructions").digest("hex")}`,
+              postFiles: [],
+            },
+          ],
+        }),
+      );
+      await adoptFixtureRoot(agentDir);
       for (const reason of ["startup", "new"]) {
         statuses.set("sync", "stale");
         for (const handler of starts ?? []) await handler({ type: "session_start", reason }, ctx);
         assert.equal(statuses.get("sync"), undefined);
       }
+      assert.equal(await readFile(target, "utf8"), "original instructions");
+      await assert.rejects(readFile(join(transaction, "journal.json")), { code: "ENOENT" });
       await command.handler("init", ctx);
       assert.ok(
         titles.some(
@@ -171,7 +195,8 @@ test("generated runtime is mapped, external, self-contained, and loadable by Pi"
         (error: NodeJS.ErrnoException) => error.code === "ENOENT",
       );
       for (const reason of ["reload", "quit", "quit"]) {
-        statuses.set("sync", "stale");
+        // Closed owners are idempotent; do not manufacture a newer owner's raw status.
+        if (reason === "reload") statuses.set("sync", "stale");
         for (const handler of shutdowns ?? []) {
           await handler({ type: "session_shutdown", reason }, ctx);
         }
@@ -183,6 +208,7 @@ test("generated runtime is mapped, external, self-contained, and loadable by Pi"
       loaded.runtime.invalidate("generated setup smoke complete");
     }
   } finally {
+    await stopDaemon(agentDir);
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(root, { force: true, recursive: true });
@@ -197,6 +223,11 @@ describe("generated lazy background check", { concurrent: false, shuffle: false 
   let reloadReady: Promise<void> | undefined;
   let foregroundReady = Promise.resolve();
   let loaded: ReturnType<DefaultResourceLoader["getExtensions"]> | undefined;
+  let backend: Server | undefined;
+  const requested = deferred();
+  const responseClosed = deferred();
+  let requests = 0;
+  let aborted = false;
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 
   function ensureFixture(): Promise<void> {
@@ -206,7 +237,23 @@ describe("generated lazy background check", { concurrent: false, shuffle: false 
       agentDir = join(root, "agent");
       await builder.buildRuntime({ outputDirectory: join(root, "dist") });
       await mkdir(agentDir);
-      await writeFile(join(agentDir, "pi-sync.json"), JSON.stringify(v3WebDavSettings({ automatic: true })));
+      const listener = createServer((_request, response) => {
+        requests++;
+        requested.resolve();
+        response.on("close", () => {
+          aborted = true;
+          responseClosed.resolve();
+        });
+        // Keep the actual daemon request pending until foreground cancellation.
+      });
+      backend = listener;
+      await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+      const address = listener.address();
+      assert.ok(address && typeof address !== "string");
+      const settings = v3WebDavSettings({ automatic: true });
+      settings.storageConnections.dav.url = `http://127.0.0.1:${address.port}/dav`;
+      await writeFile(join(agentDir, "pi-sync.json"), JSON.stringify(settings));
+      await adoptFixtureRoot(agentDir);
       await writeFile(join(agentDir, "settings.json"), "{}\n");
       process.env.PI_CODING_AGENT_DIR = agentDir;
     })();
@@ -221,6 +268,12 @@ describe("generated lazy background check", { concurrent: false, shuffle: false 
     await reloadReady?.catch(() => {});
     await foregroundReady.catch(() => {});
     loaded?.runtime.invalidate("generated background check smoke complete");
+    if (agentDir) await stopDaemon(agentDir);
+    if (backend) {
+      const listener = backend;
+      listener.closeAllConnections();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     if (root) await rm(root, { force: true, recursive: true });
@@ -240,6 +293,7 @@ describe("generated lazy background check", { concurrent: false, shuffle: false 
       loaded = loader.getExtensions();
       await loader.reload();
       loaded = loader.getExtensions();
+      bindMockToolLoadout(loaded.runtime);
       assert.deepEqual(loaded.errors, []);
       assert.equal(loaded.extensions.length, 1);
       assert.ok(loaded.extensions[0]?.commands.has("sync"));
@@ -259,28 +313,9 @@ describe("generated lazy background check", { concurrent: false, shuffle: false 
 
   async function exerciseForegroundHelp(signal: AbortSignal): Promise<void> {
     await ensureLoaded(signal);
-    const previousFetch = globalThis.fetch;
-    const requested = deferred();
-    let aborted = false;
-    let requests = 0;
     const extension = loaded?.extensions[0];
     assert.ok(extension);
     const context = createMockContext({ mode: "rpc" });
-    globalThis.fetch = (async (_input, init) => {
-      assert.equal(init?.method, "GET");
-      requests++;
-      requested.resolve();
-      return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener(
-          "abort",
-          () => {
-            aborted = true;
-            reject(new DOMException("Aborted", "AbortError"));
-          },
-          { once: true },
-        );
-      });
-    }) as typeof fetch;
     const cancelWait = () => requested.resolve();
     signal.addEventListener("abort", cancelWait, { once: true });
     try {
@@ -293,6 +328,8 @@ describe("generated lazy background check", { concurrent: false, shuffle: false 
       assert.equal(aborted, false);
       await extension.commands.get("sync")?.handler("help", context.ctx);
       signal.throwIfAborted();
+      await responseClosed.promise;
+      signal.throwIfAborted();
       assert.equal(aborted, true);
       assert.equal(requests, 1);
       assert.ok(context.notifications.some((n) => n.message.includes("/sync")));
@@ -303,7 +340,6 @@ describe("generated lazy background check", { concurrent: false, shuffle: false 
           await handler({ type: "session_shutdown", reason: "reload" }, context.ctx);
       } finally {
         signal.removeEventListener("abort", cancelWait);
-        globalThis.fetch = previousFetch;
       }
     }
   }
@@ -329,6 +365,44 @@ test("failed runtime publication restores the previous output", async () => {
     );
     assert.deepEqual(await listFiles(root), ["dist/previous.ts"]);
     assert.equal(await readFile(join(output, "previous.ts"), "utf8"), "previous");
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
+test("invalid embedded metadata and native or Jiti imports fail before publication", async () => {
+  const builder = await loadBuilder();
+  const root = await mkdtemp(join(packageRoot, ".pi-sync-build-test-"));
+  const output = join(root, "dist");
+  try {
+    await mkdir(output);
+    await writeFile(join(output, "previous.ts"), "previous");
+    await assert.rejects(
+      builder.buildRuntime({
+        outputDirectory: output,
+        validateOutput: async (staging) => {
+          for (const [file, replacement, expected] of [
+            ["daemon/package.json", '{"version":"0.0.0"}', /Invalid embedded daemon version/u],
+            ["daemon/dist/index.js", 'export * from "./missing.js";', /relative import has no exact runtime target/u],
+            ["index.ts", 'import("#pi-sync-daemon/engine/missing");', /Embedded daemon import has no exact/u],
+            ["daemon/dist/index.js", 'import("./cli.js");', /host graph reaches the Node-only CLI/u],
+          ] as const) {
+            const path = join(staging, file);
+            const original = await readFile(path, "utf8");
+            await writeFile(path, file.endsWith(".json") ? replacement : `${original}\n${replacement}\n`);
+            try {
+              await assert.rejects(builder.validateGeneratedFiles(staging), expected);
+            } finally {
+              await writeFile(path, original);
+            }
+          }
+          await rm(join(staging, "daemon/dist/cli.js"));
+          await builder.validateGeneratedFiles(staging);
+        },
+      }),
+      /Embedded daemon is missing cli.js/u,
+    );
+    assert.deepEqual(await listFiles(root), ["dist/previous.ts"]);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -377,5 +451,23 @@ function assertSourceBoundaries(metadata: BuildMetadata) {
     active.delete(file);
     visited.add(file);
   }
+  const commandPath = "src/commands/command-handler.ts";
+  const foreground = new Set<string>();
+  function visitForeground(file: string) {
+    if (foreground.has(file)) return;
+    foreground.add(file);
+    for (const imported of inputs?.[file]?.imports ?? []) {
+      if (imported.kind === "dynamic-import") continue;
+      assert.equal(
+        imported.external === true &&
+          (imported.path === "@narumitw/pi-tui-kit" || imported.path.startsWith("@narumitw/pi-tui-kit/")),
+        false,
+        `Loading ${commandPath} must not load Kit through ${file}`,
+      );
+      if (!imported.external) visitForeground(imported.path);
+    }
+  }
   for (const file of Object.keys(inputs)) visit(file);
+  assert.ok(inputs[commandPath]);
+  visitForeground(commandPath);
 }

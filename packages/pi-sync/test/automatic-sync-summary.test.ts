@@ -12,7 +12,65 @@ import {
   STARTUP_TRANSFER_DESCRIPTION,
   startupTransferSummary,
 } from "../src/ui/sync-behavior.js";
+import { showSyncSetups } from "../src/ui/sync-setups-ui.js";
 import { v3S3Settings, withTempHome } from "./helpers.js";
+
+for (const agentMode of [false, true])
+  test(`saved continuous preference with agentMode=${agentMode} is clear in status, help, and setup reviews`, async () =>
+    withTempHome(async (agentDir) => {
+      await fs.mkdir(agentDir, { recursive: true });
+      const settings = v3S3Settings();
+      Object.assign(settings.syncSetups.home.sync, { agentMode, continuous: true });
+      Object.assign(settings.syncSetups, {
+        work: {
+          ...settings.syncSetups.home,
+          storage: { ...settings.syncSetups.home.storage, path: "work" },
+        },
+      });
+      const before = JSON.stringify(settings);
+      await fs.writeFile(localConfigPath(), before);
+      const manager = await describeManagerState();
+      let switchReview = "";
+      const frames: string[] = [];
+      const choices = ["home (current)", undefined, undefined];
+      let customCalls = 0;
+      const context = createMockContext({
+        mode: "rpc",
+        custom: async () => {
+          customCalls++;
+        },
+        select: async (title: string) => {
+          frames.push(title);
+          return choices.shift();
+        },
+        confirm: async (title: string, body: string) => {
+          switchReview = `${title}\n${body}`;
+          return false;
+        },
+      });
+      await executeCommand("help", context.ctx, undefined, createSyncLoaders({}));
+      const switched = await showSetupSwitcher(context.ctx, async () => undefined, "work");
+      await showSyncSetups(context.ctx, {
+        add: async () => undefined,
+        edit: async () => undefined,
+        makeCurrent: async () => undefined,
+        remove: async () => undefined,
+      });
+      const help = context.notifications.find((entry) => entry.message.startsWith("Usage:"))?.message ?? "";
+      const detail = frames.find((frame) => frame.includes("Sync setup “home”")) ?? "";
+      for (const review of [detail, switchReview]) {
+        assert.match(review, /Automatic sync:/u);
+        assert.doesNotMatch(review, /Autonomous sync|Continuous sync/u);
+      }
+      assert.doesNotMatch(manager.title, /Auto-apply:|Background sync:|Scheduler|Automatic requests|Accounting:/u);
+      assert.ok(!manager.actions.includes("Retry refused model result…"));
+      assert.match(help, /Autonomous sync and Continuous sync are retired/u);
+      assert.match(help, /Use Sync now to review a transfer or enable Startup transfer/u);
+      assert.doesNotMatch([manager.title, help, detail, switchReview].join("\n"), /experimental|agent[ -]mode/i);
+      assert.equal(switched, false);
+      assert.equal(customCalls, 0);
+      assert.equal(await fs.readFile(localConfigPath(), "utf8"), before);
+    }));
 
 for (const automatic of [false, true]) {
   for (const automaticTransfer of [false, true]) {
@@ -23,8 +81,8 @@ for (const automatic of [false, true]) {
         Object.assign(settings.syncSetups.home.sync, { automaticTransfer });
         await fs.writeFile(localConfigPath(), JSON.stringify(settings));
         const state = await describeManagerState();
-        assert.match(state.title, new RegExp(`Automatic sync: ${automatic ? "On" : "Off"}`));
-        assert.match(state.title, new RegExp(`Startup transfer: ${automaticTransfer ? "On" : "Off"}`));
+        assert.equal(state.title.includes("Automatic transfer permission: On"), automaticTransfer);
+        assert.doesNotMatch(state.title, /Auto-apply: On/);
         for (const type of ["s3", "git", "webdav"] as const) {
           const text = startupTransferSummary({ automaticTransfer, backend: { type } });
           assert.equal(text === "Off", !automaticTransfer);
@@ -41,7 +99,7 @@ for (const automatic of [false, true]) {
     });
   }
   for (const sessions of [false, true]) {
-    test(`automatic=${automatic} sessions=${sessions}: manager, config, and switch disclose shutdown scope`, async () => {
+    test(`automatic=${automatic} sessions=${sessions}: manager and switch disclose shutdown scope`, async () => {
       await withTempHome(async (agentDir) => {
         await fs.mkdir(agentDir, { recursive: true });
         const settings = v3S3Settings({
@@ -59,7 +117,10 @@ for (const automatic of [false, true]) {
         const expected = automatic
           ? "On (startup check; shutdown pushes selected content if sessions included)"
           : "Off";
-        assert.ok((await describeManagerState()).title.includes(`Automatic sync: ${expected}`));
+        assert.equal(
+          (await describeManagerState()).title.includes("Automatic transfer permission: On"),
+          automatic && sessions,
+        );
         let confirmation = "";
         const context = createMockContext({
           mode: "rpc",
@@ -68,8 +129,6 @@ for (const automatic of [false, true]) {
             return false;
           },
         });
-        await executeCommand("config", context.ctx, undefined, createSyncLoaders({}));
-        assert.ok(context.notifications.some((n) => n.message.includes(`automatic sync: ${expected}`)));
         assert.equal(
           await showSetupSwitcher(
             context.ctx,

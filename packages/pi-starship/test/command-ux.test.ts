@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KeybindingsManager } from "@earendil-works/pi-coding-agent";
@@ -11,14 +11,14 @@ import { registerStarshipCommand } from "../src/commands.js";
 import { BUILT_IN_EXAMPLE, type LoadedStarshipConfig, loadStarshipConfig } from "../src/config.js";
 import { STARSHIP_PRESETS } from "../src/presets/catalog.js";
 
-test("/starship distinguishes built-in defaults, saved built-in, custom, and fallback states", async () => {
+test("/starship distinguishes Pi native footer, saved Starship built-in, custom, and fallback states", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-starship-command-state-"));
   try {
     const cases = [
       {
         name: "missing",
         path: join(root, "missing.toml"),
-        expected: /Built-in defaults · Healthy/u,
+        expected: /Pi native footer · Healthy/u,
       },
       {
         name: "saved built-in",
@@ -104,10 +104,11 @@ test("Presets stays shallow, identifies the exact active document, and restores 
     assert.match(full, /Minimal/u);
     assert.match(full, /Bracketed Segments/u);
     assert.match(full, /Catppuccin Powerline/u);
-    assert.match(full, /Nerd Font Symbols/u);
+    assert.match(full, /Catppuccin Tmux/u);
+    assert.match(full, /Lualine Bubbles/u);
     assert.match(full, /Currently applied/u);
     assert.match(full, /Cannot apply: Already applied; press e to customize/u);
-    assert.match(full, /\(1\/13\)/u);
+    assert.ok(full.includes(`(1/${STARSHIP_PRESETS.length})`));
     assert.deepEqual(previewed, ["minimal"]);
     tui.press("tui.select.confirm");
     await flushAsyncWork();
@@ -116,12 +117,12 @@ test("Presets stays shallow, identifies the exact active document, and restores 
     const lastPreset = tui.render().join("\n");
     assert.match(lastPreset, /Tokyo Night/u);
     assert.match(lastPreset, /requires Nerd Font/u);
-    assert.match(lastPreset, /\(13\/13\)/u);
+    assert.ok(lastPreset.includes(`(${STARSHIP_PRESETS.length}/${STARSHIP_PRESETS.length})`));
     assert.equal(previewed.at(-1), "tokyo-night");
     tui.press("home");
     assert.equal(previewed.at(-1), "minimal");
     tui.press("tui.select.pageDown");
-    assert.equal(previewed.at(-1), "plain-text-symbols");
+    assert.equal(previewed.at(-1), STARSHIP_PRESETS[10]?.id);
     tui.press("tui.select.cancel");
     await tui.waitForOpen();
     assert.match(tui.render().join("\n"), /→ Presets/u);
@@ -294,6 +295,9 @@ test("preset preview cancellation is inert and confirmed apply replaces atomical
     assert.equal(applied, 0);
     assert.equal(previewed.at(-1), undefined);
 
+    const selectedPresetIndex = STARSHIP_PRESETS.findIndex((preset) => preset.id === "lualine-bubbles");
+    const selectedPreset = STARSHIP_PRESETS[selectedPresetIndex];
+    assert.ok(selectedPreset);
     const appliedTui = createTuiHarness({ width: 50, rows: 16 });
     const appliedContext = createMockContext({
       mode: "tui",
@@ -309,13 +313,19 @@ test("preset preview cancellation is inert and confirmed apply replaces atomical
     appliedTui.press("tui.select.down");
     appliedTui.press("tui.select.confirm");
     await appliedTui.waitForOpen();
+    for (let index = 0; index < selectedPresetIndex; index++) appliedTui.press("tui.select.down");
+    assert.equal(previewed.at(-1), selectedPreset.id);
     appliedTui.press("tui.select.confirm");
     await running;
-    assert.equal(readFileSync(path, "utf8"), STARSHIP_PRESETS[0]?.rawDocument);
+    assert.equal(readFileSync(path, "utf8"), selectedPreset.rawDocument);
     assert.equal(applied, 1);
-    assert.match(confirmation, /Minimal/u);
+    assert.match(confirmation, /Lualine Bubbles/u);
     assert.match(confirmation, /custom settings, unknown fields, and comments will be replaced/iu);
     assert.match(confirmation, /previous document will be kept in History/u);
+    const historyDirectory = join(root, "pi-starship", "history");
+    const history = readdirSync(historyDirectory);
+    assert.equal(history.length, 1);
+    assert.equal(readFileSync(join(historyDirectory, history[0] ?? ""), "utf8"), original);
     assert.equal(previewed.at(-1), undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -476,9 +486,7 @@ test("Configuration combines state, source, path, health, and diagnostics", asyn
     const context = createMockContext({ mode: "tui", hasUI: true, custom: tui.custom });
     const running = mock.commands.get("starship")?.handler("", context.ctx);
     await tui.waitForOpen();
-    for (let index = 0; index < 4; index += 1) tui.press("tui.select.down");
-    tui.press("tui.select.confirm");
-    await tui.waitForOpen();
+    for (let index = 0; index < 3; index += 1) tui.press("tui.select.down");
     tui.press("tui.select.confirm");
     await tui.waitForOpen();
     const frame = tui.render().join("\n");
@@ -518,10 +526,10 @@ test("healthy missing settings disable restore without creating a document", asy
     });
     const running = mock.commands.get("starship")?.handler("", context.ctx);
     await tui.waitForOpen();
-    for (let index = 0; index < 6; index += 1) tui.press("tui.select.down");
+    for (let index = 0; index < 4; index += 1) tui.press("tui.select.down");
     tui.press("tui.select.confirm");
     await tui.waitForOpen();
-    assert.match(tui.render().join("\n"), /Already using defaults · no file to replace/u);
+    assert.match(tui.render().join("\n"), /Already using Pi native footer · no file to remove/u);
     assert.equal(confirmations, 0);
     assert.equal(existsSync(path), false);
     tui.press("ctrl+c");
@@ -617,6 +625,9 @@ test("preset picker uses injected navigation bindings and exposes their hints", 
     assert.match(frame, /q\s+back/u);
     tui.send("j");
     assert.equal(previewed.at(-1), "bracketed-segments");
+    tui.send("j");
+    tui.send("j");
+    assert.equal(previewed.at(-1), "catppuccin-tmux");
     tui.send("q");
     await tui.waitForOpen();
     assert.equal(previewed.at(-1), undefined);
@@ -685,7 +696,7 @@ test("preview uses injected keybindings and exposes their hints", async () => {
   }
 });
 
-test("Escape returns a preview draft to editing and restores the main selection", async () => {
+test("compatibility editor returns a preview draft to editing without a main-menu editor", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-starship-command-preview-edit-"));
   const path = join(root, "pi-starship.toml");
   try {
@@ -710,18 +721,13 @@ test("Escape returns a preview draft to editing and restores the main selection"
         return editorCalls === 1 ? "format = 'draft'\n" : undefined;
       },
     });
-    const running = mock.commands.get("starship")?.handler("", context.ctx);
-    await tui.waitForOpen();
-    tui.press("tui.select.confirm");
+    const running = mock.commands.get("starship")?.handler("settings", context.ctx);
     await tui.waitForOpen();
     tui.press("tui.select.down");
     tui.press("tui.select.confirm");
-    await tui.waitForOpen();
+    await running;
     assert.equal(editorCalls, 2);
     assert.equal(drafts[1], "format = 'draft'\n");
-    assert.match(tui.render().join("\n"), /→ Customize footer/u);
-    tui.press("ctrl+c");
-    await running;
     assert.equal(existsSync(path), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -748,12 +754,10 @@ test("Ctrl+C in preview closes the whole /starship workflow", async () => {
       editor: async () => "format = 'draft'\n",
     });
     let settled = false;
-    const running = Promise.resolve(mock.commands.get("starship")?.handler("", context.ctx));
+    const running = Promise.resolve(mock.commands.get("starship")?.handler("settings", context.ctx));
     void running.then(() => {
       settled = true;
     });
-    await tui.waitForOpen();
-    tui.press("tui.select.confirm");
     await tui.waitForOpen();
     tui.press("ctrl+c");
     await flushAsyncWork();

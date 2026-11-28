@@ -10,7 +10,7 @@ Explicit completion, blocker, and wait tools give each managed run a clear stopp
 
 - Starts and manages one session goal through `/goal` and its status, pause, resume, edit, and clear routes.
 - Continues exactly once from Pi's settled idle boundary after queued work, retries, and compaction have finished.
-- Waits quietly for a follow-up when transient provider retries are exhausted instead of terminally blocking the Goal.
+- Waits quietly after exhausted retries or unclassified provider errors; optional usage-limit recovery can schedule later requests.
 - Uses explicit `goal_complete`, `goal_blocked`, and `goal_wait` tools with stale-goal guards and evidence requirements.
 - Renders an accepted `goal_complete` summary as Markdown in the TUI.
 - Tracks active, paused, blocked, usage-limited, budget-limited, waiting, and complete outcomes separately.
@@ -62,7 +62,8 @@ A missing file uses the defaults without creating it:
     "automaticTurns": 25,
     "noProgressTurns": 3
   },
-  "rpc": { "enabled": false }
+  "rpc": { "enabled": false },
+  "retryUsageLimits": false
 }
 ```
 
@@ -70,6 +71,12 @@ The automatic-work limit counts model responses in Goal-owned automatic work, in
 The no-progress guard pauses repeated tool-free output.
 Choose **Unlimited** or **Off** explicitly to disable the corresponding guard; Unlimited requires confirmation and can continue consuming tokens and provider cost.
 Neither these guards nor an optional token budget is a dollar-cost cap.
+
+**Retry usage limits** is **Off** by default: recognized quota errors stop the Goal until manual resume.
+Opt in to keep the Goal waiting and attempt recovery after a usable reset hint or a fixed 15-minute fallback, without requiring another extension.
+Recovery can make paid requests and wait indefinitely for billing, credit, or entitlement action; it does not redeem credits or change authentication or settings.
+Only work-free, directly quota-rejected scheduled recovery requests are exempt from automatic-work and no-progress counters; all reported tokens still count.
+See [usage-limit recovery](./docs/settings.md#usage-limit-recovery) before enabling it.
 
 Menu saves apply immediately, run in order, preserve unknown fields, and publish atomically.
 Manual edits apply at session start or `/reload`.
@@ -89,8 +96,8 @@ Workflow mutual exclusion is cooperative and does not prevent unrelated processe
 
 Goal is independently installable and keeps its standalone behavior when no other protocol participant is present.
 On the characterized Pi `0.84.2` runtime, it participates in the anonymous `workflow:mutex:v1` `agent-workflow` group.
-An active Goal holds the group through ordinary work, external waiting, continuation delivery, compaction recovery, and provider retry.
-Paused, blocked, usage-limited, budget-limited, complete, cleared, and legacy-queue-only states do not hold it.
+An active Goal holds the group through ordinary work, external waiting, optional usage-limit recovery, continuation delivery, compaction recovery, and provider retry.
+Paused, blocked, stopped `usage_limited`, budget-limited, complete, cleared, and legacy-queue-only states do not hold it.
 
 Direct starts, menu starts, managed-run starts, stopped resumes, and stopped-goal edits use one final synchronous admission.
 Admission occurs after validation and confirmation but before any tool, Goal-state, persistence, prompt, queue, or status mutation.
@@ -129,8 +136,10 @@ Guaranteed coexistence with Plan mode requires `@narumitw/pi-plan-mode` `0.52.0`
 | `/goal clear` (alias: `stop`) | Immediately clear the goal and pending continuation, not unrelated in-flight work. |
 
 All routes support TUI and RPC; bare `/goal` and `status` reject print and JSON modes, while direct mutation routes remain available.
+Start and edit trim whitespace at the edges of the objective but preserve quotes, line breaks, and spacing inside it.
 Objectives are limited to 4,000 characters; reference a file for longer instructions.
-`--tokens` must precede the objective and accepts positive amounts such as `100k` or `1.5m`.
+Use unquoted command words and options.
+Put `--tokens <budget>` before the objective, with an unquoted positive amount such as `100k` or `1.5m`.
 `status`, `pause`, `resume`, and `clear`/`stop` reject trailing arguments; other text starts an objective.
 
 Starting, editing an active goal, or resuming can trigger paid model work; [token budgets](#-token-budgets-and-elapsed-time) are not dollar-cost caps.
@@ -139,9 +148,10 @@ See [Managing goals](./docs/managing-goals.md) for safety-epoch resets, failed-d
 
 ## 🛠️ Tools
 
-- `goal_complete` records completion only for the exact active goal id, requires an evidence-based summary, and renders an accepted summary as Markdown in the TUI.
+- `goal_complete` records completion only for the exact active goal id and requires an evidence-based summary.
+  The notification shows a short preview; the tool result renders the full summary as Markdown in the TUI.
 - `goal_blocked` records a true repeated impasse with the exact goal id, reason, evidence, and repeated-turn count.
-- `goal_wait` pauses automatic continuation after the agent arranges an external wake source, with an optional bounded resume deadline.
+- `goal_wait` pauses automatic continuation after the agent arranges an external wake source, with an optional bounded resume deadline and expandable TUI details.
 
 ## 🔁 Session and reload behavior
 
@@ -173,13 +183,13 @@ This version no longer reads that global file, and `/goal clear` removes any leg
 `@narumitw/pi-statusline` adds the default `🎯` icon unless configured otherwise:
 
 - `active 3m · automatic 12/25` — an active goal without a token budget; elapsed time counts only periods when its status is active and not waiting.
-- `waiting review monitor · automatic 12/25` — an active Goal is quiet until non-Goal work or its optional deadline wakes it; the displayed reason is sanitized and bounded.
+- `waiting` — an active Goal is quiet until non-Goal work or its optional deadline wakes it; open `/goal` → **View full status** or use `/goal status` for the reason, deadline, and automatic-work count.
 - `active 18k/100k · automatic 12/25` — an active goal with token usage and budget.
 - `active 3m · automatic Unlimited` — explicit Unlimited automatic work.
 - `paused · automatic limit 25/25` — the automatic-work limit paused the goal; `/goal` opens the recovery preview.
 - `paused · automatic 12/25` — another pause reason stopped work while preserving the finite epoch.
 - `blocked · automatic 12/25` — progress requires user or external action, or a terminal non-usage error stopped work.
-- `usage · automatic 12/25` — the provider or account usage limit stopped work.
+- `usage · automatic 12/25` — the provider or account usage limit stopped work under the manual-recovery policy; enabled recovery instead shows waiting.
 - `budget 100k/100k · automatic 12/25` — the user-configured token budget was reached; auto-continuation stops.
 - `complete` — shown briefly after `goal_complete` succeeds.
 
@@ -273,12 +283,20 @@ The tool result reports both the requested and effective values.
 Prefer deadlines measured in minutes instead of repeated short wakes.
 Omitting `resume_after_ms` intentionally permits an indefinite quiet wait.
 
+In the TUI, the tool block shows a reason preview of at most two rows, any absolute safety deadline, and how to resume.
+Use Pi's configured tool-expansion action to read the complete reason, Goal ID, and requested/effective delays when clamping occurs.
+The call header does not repeat raw arguments; rejected calls retain their rejection message.
+Print, JSON, and RPC tool results keep their original content and structured details.
+
 An accepted call keeps the canonical Goal status active, checkpoints active elapsed time, and cancels pending continuation work.
 It persists the reason and optional absolute deadline and terminates the normal single-tool run.
 Call `goal_wait` alone because Pi only guarantees early termination when every finalized result in a parallel tool batch terminates.
 
-When Pi exhausts retries for a transient provider error such as HTTP 429, pi-goal enters the same active waiting state without a deadline instead of marking the Goal blocked.
-The warning reports bounded provider status and explains that a follow-up or `/goal resume` retries the Goal.
+After Pi finishes handling a non-usage provider error, pi-goal enters the same active waiting state without a deadline unless cancellation, a failed compaction recovery, or a Goal safety limit requires a stopped state.
+This applies to exhausted, disabled, or zero-budget retries and to errors Pi does not classify for retry; this ordinary provider-error wait adds no retry attempt.
+Recognized usage limits stop by default; [opt-in recovery](./docs/settings.md#usage-limit-recovery) instead uses a scheduled active wait.
+The warning reports bounded provider status and explains how a follow-up or `/goal resume` wakes the Goal.
+An already accepted `goal_wait` keeps its reason and deadline if a later non-usage assistant error occurs; recognized usage errors instead follow the configured quota policy.
 Context-overflow compaction exhaustion remains blocked because another model turn can repeat the same oversized request without corrective compaction.
 
 Interactive input, RPC input, another extension's `sendUserMessage()` input, and supported non-Goal custom follow-ups clear the wait before their turn runs.
@@ -297,7 +315,7 @@ If that delivery throws, pi-goal restores the wait, retries once after one secon
 A deadline never sends a prompt directly from a stale timer.
 
 Waiting time is excluded from **Active elapsed**, while tokens, iteration, automatic-response count, no-progress state, and managed-run ownership remain preserved.
-The managed-run protocol continues reporting `active` without a duplicate state event because waiting is non-terminal, including after transient provider retry exhaustion.
+The managed-run protocol continues reporting `active` without a duplicate state event because waiting is non-terminal, including after exhausted retries or an unclassified provider error.
 Editing or replacing a waiting Goal clears the previous wait so the updated objective performs a fresh external-state check.
 
 ## 🚧 Blocked goals
@@ -318,16 +336,33 @@ The user can resolve the external condition and run `/goal resume` to rotate the
 
 ## 🛑 Interruption and queued-input behavior
 
-A user pause or aborted turn produces `paused`; a terminal provider/account quota error produces `usage_limited`; another non-retryable agent error produces `blocked`.
+A user pause or aborted turn produces `paused`; a final recognized provider/account quota error produces stopped `usage_limited` by default, or active waiting when `retryUsageLimits` is enabled; failed native compaction recovery produces `blocked`.
 Each stopped transition cancels pending continuation intent or delivery and aborts stale work when applicable.
 Stale tool calls remain blocked until the next non-goal user prompt, successful reactivation or replacement, or `/goal clear`.
 On `/goal clear`, the extension clears goal state, continuation markers, and any stale tool-call block without aborting an unrelated in-flight turn.
-Retryable provider interruptions and overflow compaction retries stay `active` while Pi retries.
+Pi decides provider retry and context-overflow eligibility through its native classifiers.
+Its retry settings control provider retry attempts; native compact-and-retry recovery uses Pi's compaction settings and separate recovery limit.
+Goal adds no retry patterns and does not change Pi's native retry eligibility, backoff, cancellation, or accounting.
+Its separate, default-off usage-limit policy can schedule recovery through the existing wait dispatcher after native recovery settles.
+An unclassified assistant error, including `Connection prematurely closed BEFORE response`, stays active until settlement and then enters deadline-free waiting even when Pi does not retry it.
+This intentionally also applies to invalid-request, authentication, permission, empty-message, and unrecognized account-limit errors that do not match the existing usage-limit policy.
+These errors can wait indefinitely and retain managed-run and Workflow Mutex ownership; use `/goal pause` or managed-run cancellation to stop them.
+Waiting does not repair an invalid request or guarantee recovery. A later external message can wake the same failing request and incur another provider charge.
+Pi's native classifiers and Goal's existing usage-limit classifier still use regular expressions; removing Goal retry patterns does not make the full stack regex-free.
+
+Native provider retries and overflow or truncated-response compaction retries stay `active` while Pi recovers.
 No extra continuation is queued, and automatic ownership remains charged through retry `agent_start` events.
-If matching provider recovery still exists at `agent_settled`, retries are exhausted and the Goal enters a deadline-free active wait before any continuation dispatches.
+At `agent_settled`, reported cancellation takes precedence, including a full session abort during retry backoff without another assistant response.
+An aborted automatic compaction also pauses its matching Goal through Pi's compaction failure event.
+A final recognized usage limit selects stopped `usage_limited` with recovery disabled, or scheduled active waiting with recovery enabled; otherwise remaining provider retry or unclassified-error recovery enters a deadline-free active wait before any continuation dispatches.
 A later non-Goal input wakes the same Goal without rotating its stale-turn guard, so the model can continue, complete, or enter another wait with the current `goal_id`.
 If matching compaction recovery still exists at `agent_settled`, the Goal becomes `blocked` because recovery did not produce usable context.
 Stale recovery cannot wait or block a replacement goal.
+
+Native retry-only cancellation (Escape during backoff or RPC `abort_retry`) stops further retries but does not itself pause the Goal.
+For a transient non-usage failure, it preserves the same deadline-free active wait as exhausted retries: no extra request is sent, and a later follow-up or `/goal resume` can wake the same Goal.
+Use `/goal pause` or a full session abort to pause the Goal instead.
+
 User and extension work that starts before settlement supersedes the older continuation intent, and pending messages always take priority.
 
 ## 🤝 Managed run RPC
@@ -373,6 +408,7 @@ A successful start produces canonical state on `pi-goal:event:${runId}`:
 
 Later state events use `active`, `complete`, `blocked`, `paused`, `usage_limited`, `budget_limited`, or `cleared`.
 Only `complete` is a successful terminal outcome.
+Enabled usage-limit recovery keeps the same Goal ID and managed run `active`; it does not emit terminal `usage_limited` and later reopen that run.
 A matching completion may include `summary`; other terminal outcomes may include `reason`.
 Events come only from canonical Goal persistence and only for the matching managed run.
 Manual and restored Goals are not adopted or broadcast, unchanged persistence does not duplicate a status, and each run emits at most one terminal event.
@@ -443,6 +479,7 @@ packages/pi-goal/
 ```
 
 The generated runtime is built from `src/index.ts` and does not import back into `src`.
+For internal continuation, retry, compaction, and ownership rules, see the [continuation lifecycle reference](./docs/continuation-lifecycle.md).
 
 ## 🔎 Keywords
 

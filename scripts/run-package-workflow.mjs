@@ -1,10 +1,22 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { findPackageJSON } from "node:module";
+import { dirname, join, resolve } from "node:path";
 
-const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
-const piCommand = process.platform === "win32" ? "pi.cmd" : "pi";
+import { npmInvocation } from "./npm-invocation.mjs";
+
 const unscopedNamePattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+function runNpm(args, options) {
+  return run(...npmInvocation(args), options);
+}
+
+function runPi(args) {
+  if (process.platform !== "win32") return run("pi", args);
+  const manifestPath = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  return run(process.execPath, [resolve(dirname(manifestPath), manifest.bin.pi), ...args]);
+}
 
 function run(command, args, options = {}) {
   const { allowFailure = false, ...spawnOptions } = options;
@@ -37,11 +49,11 @@ function requireUnscopedName(name) {
 function doctor(packageName) {
   requireArgument(packageName, "npm run package:doctor -- <package>");
   console.log(`package: ${packageName}`);
-  run(npmCommand, ["whoami"], { allowFailure: true });
-  run(npmCommand, ["config", "get", "registry"]);
-  run(npmCommand, ["access", "get", "status", packageName], { allowFailure: true });
-  run(npmCommand, ["dist-tag", "ls", packageName], { allowFailure: true });
-  run(npmCommand, ["view", packageName, "version"], { allowFailure: true });
+  runNpm(["whoami"], { allowFailure: true });
+  runNpm(["config", "get", "registry"]);
+  runNpm(["access", "get", "status", packageName], { allowFailure: true });
+  runNpm(["dist-tag", "ls", packageName], { allowFailure: true });
+  runNpm(["view", packageName, "version"], { allowFailure: true });
 }
 
 function doctorAll() {
@@ -59,13 +71,26 @@ function doctorAll() {
 
 function makePublic(packageName) {
   requireArgument(packageName, "npm run package:public -- <package>");
-  run(npmCommand, ["access", "set", "status=public", packageName]);
-  run(npmCommand, ["view", packageName, "version"]);
+  runNpm(["access", "set", "status=public", packageName]);
+  runNpm(["view", packageName, "version"]);
+}
+
+function resolveWorkspace(name) {
+  requireUnscopedName(name);
+  for (const directory of [`packages/${name}`, `packages/pi-${name}`]) {
+    const manifest = join(directory, "package.json");
+    if (!existsSync(manifest)) continue;
+    const value = JSON.parse(readFileSync(manifest, "utf8"));
+    if (value.name !== name && value.name !== `@narumitw/${name}` && value.name !== `@narumitw/pi-${name}`) continue;
+    return { name: value.name, directory, service: !value.pi?.extensions?.length && Boolean(value.bin) };
+  }
+  console.error(`No matching workspace: ${name}`);
+  process.exit(2);
 }
 
 function pack(name) {
-  requireUnscopedName(name);
-  run(npmCommand, ["--workspace", `@narumitw/pi-${name}`, "pack", "--dry-run"]);
+  const workspace = resolveWorkspace(name);
+  runNpm(["--workspace", workspace.name, "pack", "--dry-run"]);
 }
 
 function install(name) {
@@ -74,15 +99,19 @@ function install(name) {
     console.error(`invalid package name: ${name}`);
     process.exit(2);
   }
-  const packageName = `@narumitw/pi-${name}`;
-  const isPublished = run(npmCommand, ["view", packageName, "version"], {
+  const workspace = resolveWorkspace(name);
+  const packageName = workspace.name;
+  const isPublished = runNpm(["view", packageName, "version"], {
     allowFailure: true,
     stdio: "ignore",
   });
-  if (isPublished) {
-    run(piCommand, ["install", `npm:${packageName}`]);
+  if (workspace.service) {
+    if (!isPublished) runNpm(["--workspace", packageName, "run", "build"]);
+    runNpm(["install", "--global", isPublished ? packageName : `./${workspace.directory}`]);
+  } else if (isPublished) {
+    runPi(["install", `npm:${packageName}`]);
   } else {
-    run(piCommand, ["install", `./packages/pi-${name}`]);
+    runPi(["install", `./${workspace.directory}`]);
   }
 }
 

@@ -137,7 +137,12 @@ export function createBuiltinProviderAdapters(
       oauth: createLazyProviderOwnedOAuth("xai", loader),
     },
   ];
-  return adapters.map((adapter) => ({ ...adapter, supportsApiKey: adapter.id !== "openai-codex" }));
+  return adapters.map((adapter) => ({
+    ...adapter,
+    // Continuations also belong to auth identities on opt-in Anthropic-compatible gateways.
+    invalidateConnections: adapter.invalidateConnections ?? cleanupSessionResources,
+    supportsApiKey: adapter.id !== "openai-codex",
+  }));
 }
 
 export function resolveProviderOAuth(
@@ -190,7 +195,7 @@ export async function loginWithOAuthUI(
 type NativeOAuthLoginResult = { ok: true; credential: OAuthCredential } | { ok: false; error: unknown };
 
 type NativeOAuthComponent = {
-  render(width: number): string[];
+  render: LoginDialogComponent["render"];
   handleInput?(data: string): void;
   invalidate(): void;
   dispose?(): void;
@@ -246,7 +251,7 @@ class NativeOAuthLoginFlow {
     );
   }
 
-  render(width: number): string[] {
+  render(width: number) {
     return this.current.render(width);
   }
 

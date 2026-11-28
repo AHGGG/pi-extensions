@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { QuestionnaireAnswer, QuestionnaireQuestion, RunQuestionnaireResult } from "@narumitw/pi-tui-kit";
 
 export const PLAN_MODE_QUESTION_TOOL_NAME = "plan_mode_question";
@@ -26,7 +27,13 @@ export type PlanModeQuestionAnswer = {
   note?: string;
 };
 
-type PlanModeQuestionReason = "cancelled" | "ui_unavailable" | "plan_mode_inactive" | "invalid_input";
+type PlanModeQuestionReason =
+  | "cancelled"
+  | "ui_unavailable"
+  | "plan_mode_inactive"
+  | "invalid_input"
+  | "discussion_requested"
+  | "questions_paused";
 
 type PlanModeQuestionDetails = {
   cancelled: boolean;
@@ -70,7 +77,11 @@ export const PLAN_MODE_QUESTION_PARAMS = {
               additionalProperties: false,
               required: ["label", "description"],
               properties: {
-                label: { type: "string", description: "User-facing label (1-5 words)." },
+                label: {
+                  type: "string",
+                  description:
+                    "Plain-text label (1-5 words) with no list numbers or bullets. The questionnaire adds the numbers.",
+                },
                 description: {
                   type: "string",
                   description: "One short sentence explaining impact/tradeoff if selected.",
@@ -146,9 +157,19 @@ export function normalizePlanModeQuestionParams(input: unknown): NormalizePlanMo
 export async function answerPlanModeQuestions(
   questions: PlanModeQuestion[],
   ctx: ExtensionContext,
-  lifecycle: { isCurrent(): boolean; isEnabled(): boolean },
+  lifecycle: {
+    isCurrent(): boolean;
+    isEnabled(): boolean;
+    signal?: AbortSignal;
+    discussionRequested?(): boolean;
+  },
 ) {
-  const answers = await askPlanModeQuestions(questions, ctx, () => lifecycle.isCurrent() && lifecycle.isEnabled());
+  const answers = await askPlanModeQuestions(
+    questions,
+    ctx,
+    () => lifecycle.isCurrent() && lifecycle.isEnabled(),
+    lifecycle.signal,
+  );
   if (!lifecycle.isCurrent()) {
     return planModeQuestionCancelled(
       questions,
@@ -163,6 +184,16 @@ export async function answerPlanModeQuestions(
       "Plan-mode question cancelled because Plan mode is no longer active.",
     );
   }
+  if (lifecycle.discussionRequested?.()) {
+    return {
+      ...planModeQuestionCancelled(
+        questions,
+        "discussion_requested",
+        "The user switched to free discussion without submitting answers. Wait for the user to speak; do not reopen the questionnaire.",
+      ),
+      terminate: true,
+    };
+  }
   if (!answers) {
     return planModeQuestionCancelled(questions, "cancelled", "User cancelled the Plan-mode question prompt.");
   }
@@ -173,6 +204,7 @@ export async function askPlanModeQuestions(
   questions: PlanModeQuestion[],
   ctx: ExtensionContext,
   shouldContinue: () => boolean = () => true,
+  signal: AbortSignal | undefined = ctx.signal,
 ): Promise<PlanModeQuestionAnswer[] | undefined> {
   const { runQuestionnaire, sanitizeTerminalText } = await import("@narumitw/pi-tui-kit");
   if (!shouldContinue()) return undefined;
@@ -180,16 +212,14 @@ export async function askPlanModeQuestions(
     id: String(index),
     header: displayText(question.header, `Question ${index + 1}`, sanitizeTerminalText),
     prompt: displayText(question.question, `Question ${index + 1}`, sanitizeTerminalText),
-    options: question.options.map((option, optionIndex) => ({
-      ...option,
-      label: displayText(option.label, `Option ${optionIndex + 1}`, sanitizeTerminalText),
-    })),
+    options: displayOptions(question.options, sanitizeTerminalText),
   }));
   const result = await runQuestionnaire(ctx, {
+    blocked: { kind: "question", message: "Answer Plan mode questions" },
     questions: runnerQuestions,
     allowNotes: true,
     maxTextLength: MAX_PLAN_MODE_RESPONSE_LENGTH,
-    signal: ctx.signal,
+    signal,
     isCurrent: shouldContinue,
   });
   if (!shouldContinue()) return undefined;
@@ -235,6 +265,34 @@ function mapQuestionnaireResult(
       note: answer.note,
     });
   });
+}
+
+function displayOptions(
+  options: PlanModeQuestionOption[],
+  sanitize: (value: string) => string,
+): PlanModeQuestionOption[] {
+  const sanitized = options.map((option, index) => ({
+    ...option,
+    label: displayText(option.label, `Option ${index + 1}`, sanitize),
+  }));
+  if (sanitized.length < 2) return sanitized;
+
+  // Strip a prefix only from a complete sequence with one marker style. Kit adds the visible numbers.
+  const unnumbered: PlanModeQuestionOption[] = [];
+  let marker: string | undefined;
+  for (const [index, option] of sanitized.entries()) {
+    const match = option.label.trimStart().match(/^(\d+)([.)])\s+(\S.*)$/u);
+    const label = match?.[3];
+    if (!label || match[1] !== String(index + 1) || (marker !== undefined && match[2] !== marker)) {
+      return sanitized;
+    }
+    if (!/[^\s\p{Default_Ignorable_Code_Point}]/u.test(label)) return sanitized;
+    // Measure without whitespace, but keep the original label text.
+    if (visibleWidth(label.replace(/\s/gu, "")) === 0) return sanitized;
+    marker = match[2];
+    unnumbered.push({ ...option, label });
+  }
+  return unnumbered;
 }
 
 function displayText(value: string, fallback: string, sanitize: (value: string) => string): string {

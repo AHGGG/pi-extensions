@@ -6,6 +6,8 @@ The repository showcase uses the local built Kit, not a separately installed dem
 
 ## Implemented boundaries
 
+The main menu uses Kit's existing searchable choice screen to filter demo names and descriptions. Every demo route remains available; search uses native Input editing and paste behavior.
+
 Runtime information resolves the actual ESM export, checks function and API identity, and displays a sanitized real module origin plus its manifest version. The launcher builds before starting Pi; the extension loads Kit only when `/tui-kit-showcase` runs.
 
 Secret input uses synthetic values and discards submitted payload references. Model and thinking selectors change only in-memory demo state, including save-default intent. Theme samples use callback roles, `theme.style()`, concrete colors, and appearance without changing host settings. Tasks have separate success, failure, and cancellation cases, with bounded timers and abort cleanup.
@@ -92,11 +94,67 @@ Ctrl+C: close all demo overlays, including under neste
 ──────────────────────────────────────────────────────
 ```
 
+## Floating diff prototype
+
+From the checkout root, run `npm run showcase:tui-kit`, open `/tui-kit-showcase`, and select **Floating diff**. The overlay compares two in-memory text fixtures with three context lines per change. It shows a notice instead of a partial result if the combined input, output, or diff work exceeds its preview bound. It does not read user files, call Git, or accept changes. It does not add a published API or a side-by-side layout.
+
+With Pi fullscreen mouse input enabled, click `−` to collapse the diff into a one-line title at the bottom, or `+` to restore it in its previous mode. The minimized title keeps keyboard focus so you can restore or close it. Click `□` to use the entire visible Pi terminal area, or `❐` to restore the saved size and position. Maximizing does not change the terminal mode. Click `×` for the same return to Showcase as the configured cancel key or Ctrl+C. The blank cells on each side of an icon are part of its click target. The normal and maximized title share the top border, so they do not use an extra document row. If another overlay has focus, clicking the diff's `×` closes only the diff without reopening the menu over the focused overlay.
+
+In either TUI mode, `m` minimizes or restores and `z` maximizes or restores the normal size. If those keys conflict with a native action, the title uses `u` or `w` if available; if neither candidate is available for an action, that action is omitted. Pi regular mode does not send mouse clicks to the overlay. If the host consumes Ctrl+C first, the demo warns instead of opening.
+
+For a physical check in fullscreen mode, left-drag the title text to move the normal window. Drag each edge and corner to resize; on the top row, grab the horizontal rule, not the title text or a button. Check that the opposite edge or corner stays fixed and that minimized and maximized windows cannot be resized. Click each control; press a button, drag off it, and release to check that no action runs. Verify the saved position and size after maximizing and restoring. Scroll, minimize, then restore and check that the reading position remains. Resize to a narrow terminal and confirm that the last added line stays reachable. In regular mode, repeat with the title shortcuts, and check that Esc (or the configured cancel key) and Ctrl+C return to Showcase from each size. No provider or credentials are required.
+
+The following component frames came from Pi's fullscreen renderer harness, with ANSI color removed. The prototype also runs in the regular renderer harness and through the real Pi Jiti resource loader. These captures do not verify physical terminal color, key protocol negotiation, or visual acceptance.
+
+Wide, top of the diff (72 columns × 16 rows):
+
+```text
+╭─ Floating diff · m minimize · z maximize ─────────────────── −  □  × ╮
+│--- a/settings.toml                                                   │
+│+++ b/settings.toml                                                   │
+│@@ -1,6 +1,6 @@                                                       │
+│ # Synthetic settings                                                 │
+│-title = "Before"                                                     │
+│-preview = false                                                      │
+│+title = "After"                                                      │
+│+preview = true                                                       │
+│ option_1 = true                                                      │
+│ option_2 = true                                                      │
+│ option_3 = true                                                      │
+│@@ -19,5 +19,5 @@                                                     │
+│1-12/20                                                               │
+│↑/↓ navigate • esc close                                              │
+╰─────────────────────────────────────────────────────────────────────◢╯
+```
+
+In the same 80-column terminal, the minimized title (64 columns) and the top of the maximized diff (80 columns):
+
+```text
+╶ Floating diff · m restore · ctrl+c close                +  × ╴
+
+╭─ Floating diff · m minimize · z restore size ─────────────────────── −  ❐  × ╮
+│--- a/settings.toml                                                           │
+```
+
+Narrow end after restoring and resizing (32 columns × 9 rows):
+
+```text
+╭─ Floating diff ───── −  □  × ╮
+│-theme = "light"              │
+│+message = "你好 🙂 — a long l│
+│ine that wraps inside the wind│
+│ow instead of being cut off"  │
+│+theme = "dark"               │
+│17-21/21                      │
+│↑/↓ navigate • esc close      │
+╰─────────────────────────────◢╯
+```
+
 ## Physical terminal handoff
 
 **Responsible role:** maintainer or tester with the target terminal/client. **Prerequisite:** a local build and passing deterministic checks; use synthetic data only. **Action:** perform the steps below. **Expected result:** correct focus, native input ownership, bounded layout, and complete source capture. **Unverified behavior:** hardware cursor, IME placement, terminal negotiation, subjective colors, OS clipboard access, and remote OSC 52 acceptance. **Restriction:** simulated output does not establish physical acceptance; automated checks must not overwrite a real clipboard.
 
-1. Run `npm run showcase:tui-kit`, then `/tui-kit-showcase` without arguments; inspect Runtime information and confirm the origin belongs to this checkout's built Kit.
+1. Run `npm run showcase:tui-kit`, then `/tui-kit-showcase` without arguments. Type `built module origin` to find Runtime information by its description; open it and confirm the origin belongs to this checkout's built Kit. Return to the menu, test a query with no matches, then clear the query and verify that the entries return.
 2. Exercise secret masking, editable prefill, selector search/current/default markers, save-default intent, task success/failure/cancellation, and menu return; verify that no real model or settings changed.
 3. Inspect theme samples; close the view before manually changing Pi's Theme or Show hardware cursor setting. Reopen input examples with hardware cursor off and on, test IME composition and narrow resize, then restore the host settings.
 4. In fullscreen mode, test pointer press/click/drag, handled and unhandled wheel, nested overlay completion, Ctrl+C, and an unrelated overlay. To compare regular mode after building, run `pi --no-extensions --no-skills --no-session --tui-mode regular -e ./packages/pi-tui-kit/scripts/showcase/extension.ts`.

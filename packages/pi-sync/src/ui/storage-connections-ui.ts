@@ -1,14 +1,20 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { defineMenu, runMenu } from "@narumitw/pi-tui-kit";
+import { readActiveLocalConfigDocumentForRepair } from "../settings/config-file.js";
 import {
   addStorageConnection,
   removeStorageConnection,
   updateStorageConnection,
 } from "../settings/settings-management.js";
-import { readLocalConfigObject } from "../settings/settings-store.js";
-import { isCloudflareR2Endpoint, normalizeS3Endpoint, ownRecord } from "../settings/settings-validation.js";
+import {
+  isCloudflareR2Endpoint,
+  normalizeS3Endpoint,
+  ownRecord,
+  validateSettingsDocument,
+} from "../settings/settings-validation.js";
 import { syncErrorGuidance } from "../sync/sync-error-guidance.js";
+import { captureMutationOwner } from "../sync/sync-local.js";
 import { showAddGitStorageProfile, showEditGitStorageProfile } from "./setup/git-ui.js";
 import { applyS3CredentialUpdate, chooseS3Credentials, chooseS3CredentialUpdate } from "./setup/s3-credentials-ui.js";
 import { promptResourceName } from "./setup/setup-prompts.js";
@@ -18,6 +24,15 @@ import { showAddWebDavStorageProfile, showEditWebDavStorageProfile } from "./set
 import { safeTerminalText } from "./terminal-text.js";
 
 export async function showStorageConnections(ctx: ExtensionCommandContext, signal?: AbortSignal) {
+  const validateOwner = captureMutationOwner(ctx, signal);
+  const isCurrent = () => {
+    try {
+      validateOwner();
+      return true;
+    } catch {
+      return false;
+    }
+  };
   let selectedName: string | undefined;
   const nameById = new Map<string, string>();
   type Screen = "list" | "detail";
@@ -98,22 +113,24 @@ export async function showStorageConnections(ctx: ExtensionCommandContext, signa
         }
         return { kind: "stay" };
       },
-      remove: async ({ state }) => {
+      remove: async ({ state, signal: actionSignal }) => {
         if (!state.selected || state.selected.name !== selectedName) return { kind: "rejected" };
         const name = state.selected.name;
         const confirmed = await ctx.ui.confirm(
           "Remove storage connection?",
           `Remove local storage connection “${safeTerminalText(name)}”? Remote data and history are not deleted.`,
-          { signal },
+          { signal: actionSignal },
         );
-        if (!confirmed || signal?.aborted) return { kind: "rejected" };
+        if (!confirmed || actionSignal.aborted || !isCurrent()) return { kind: "rejected" };
         try {
-          await removeStorageConnection(name, signal);
+          await removeStorageConnection(name, actionSignal);
+          if (actionSignal.aborted || !isCurrent()) return { kind: "close" };
           ctx.ui.notify(`Removed storage connection “${safeTerminalText(name)}”.`, "info");
           selectedName = undefined;
           return { kind: "back" };
         } catch (error) {
-          notifyConnectionError(ctx, name, error, signal);
+          if (actionSignal.aborted || !isCurrent()) return { kind: "close" };
+          notifyConnectionError(ctx, name, error, actionSignal);
           return { kind: "stay" };
         }
       },
@@ -124,27 +141,29 @@ export async function showStorageConnections(ctx: ExtensionCommandContext, signa
     },
   });
   await runMenu(ctx, menu, {
-    getState: () => loadStorageMenuState(selectedName, signal),
+    getState: ({ signal: loadSignal }) => loadStorageMenuState(selectedName, loadSignal),
     signal,
-    isCurrent: () => !signal?.aborted,
+    isCurrent,
   });
 }
 
 async function loadStorageMenuState(selectedName: string | undefined, signal?: AbortSignal) {
-  const raw = await readLocalConfigObject();
+  const document = await readActiveLocalConfigDocumentForRepair();
+  signal?.throwIfAborted();
+  const raw = document && validateSettingsDocument(document.parsed);
   if (signal?.aborted) throw signal.reason;
   const profiles = ownRecord(raw?.storageConnections) ?? {};
   const profile = selectedName ? ownRecord(profiles[selectedName]) : undefined;
   if (!selectedName || !profile) {
     return {
-      supportedVersion: raw?.version === 3 || raw?.version === 4 || raw?.version === 5,
+      supportedVersion: raw !== undefined,
       profiles,
       selected: undefined,
     };
   }
   const usedBy = referencingSetups(raw, selectedName);
   return {
-    supportedVersion: raw?.version === 3 || raw?.version === 4 || raw?.version === 5,
+    supportedVersion: raw !== undefined,
     profiles,
     selected: {
       name: selectedName,

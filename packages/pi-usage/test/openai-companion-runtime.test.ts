@@ -10,6 +10,8 @@ import {
   ModelRegistry,
   ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
+import { getKeybindings } from "@earendil-works/pi-tui";
+import { createTuiHarness } from "@narumitw/pi-tui-kit/testing";
 import { afterEach, test, vi } from "vitest";
 import { createCustomSelectorHarness, createMockContext, createMockPi } from "../../../test/support.js";
 import { createUsageSettingsRuntime } from "../src/settings.js";
@@ -166,7 +168,9 @@ function mockFetch() {
   const calls: string[] = [];
   vi.stubGlobal("fetch", async (url: string) => {
     calls.push(url);
-    return new Response(JSON.stringify(url.endsWith("/apps") ? apps : plan));
+    return new Response(
+      JSON.stringify(url === "https://chatgpt.com/backend-api/wham/usage/chatpass/apps" ? apps : plan),
+    );
   });
   return calls;
 }
@@ -230,14 +234,14 @@ for (const action of ["another", "all"] as const) {
       }),
     });
     vi.stubGlobal("fetch", async (url: string) => {
-      if (url.includes("deepseek.com"))
+      if (url === "https://api.deepseek.com/user/balance")
         return new Response(
           JSON.stringify({
             is_available: true,
             balance_infos: [{ currency: "USD", total_balance: "1", granted_balance: "0", topped_up_balance: "1" }],
           }),
         );
-      if (url.endsWith("/apps")) return new Response(JSON.stringify(apps));
+      if (url === "https://chatgpt.com/backend-api/wham/usage/chatpass/apps") return new Response(JSON.stringify(apps));
       planRead = true;
       return new Response(JSON.stringify(plan));
     });
@@ -434,7 +438,13 @@ for (const reset of ["missing", "expired", "future"] as const) {
         limit_window_seconds: 18000,
         ...(reset === "missing" ? {} : { reset_at: now / 1000 + (reset === "future" ? 90 : -60) }),
       };
-      return new Response(JSON.stringify(url.endsWith("/apps") ? apps : { rate_limit: { primary_window: window } }));
+      return new Response(
+        JSON.stringify(
+          url === "https://chatgpt.com/backend-api/wham/usage/chatpass/apps"
+            ? apps
+            : { rate_limit: { primary_window: window } },
+        ),
+      );
     });
     vi.stubGlobal("fetch", fetch);
     try {
@@ -513,17 +523,31 @@ test("real Pi resolves companion OAuth but never reuses it after a runtime API-k
   }
 });
 
+type SettingsHarness = {
+  handleInput(data: string): unknown;
+  render(): readonly string[];
+  dispose(): void;
+};
+
 async function settingsCommand(
   state: Awaited<ReturnType<typeof setup>>,
-  change: (harness: ReturnType<typeof createCustomSelectorHarness>) => Promise<void>,
+  change: (harness: SettingsHarness) => Promise<void>,
 ) {
   let opened = false;
   Object.assign(state.context.ctx.ui, {
     custom: async (factory: unknown) => {
-      const harness = createCustomSelectorHarness(factory, 120, undefined, 35);
+      const tui = createTuiHarness({ width: 120, rows: 35, keybindings: getKeybindings() });
+      let kitScreen = false;
+      const running = tui.custom(async (...args) => {
+        const component = await (factory as Parameters<typeof tui.custom>[0])(...args);
+        kitScreen = "__piTuiKitScreen" in component && component.__piTuiKitScreen === true;
+        return component;
+      });
+      const harness: SettingsHarness = { handleInput: tui.send, render: tui.render, dispose: tui.dispose };
       try {
+        await tui.waitForOpen();
         const text = harness.render().join("\n");
-        if (harness.isPiTuiKitScreen) {
+        if (kitScreen) {
           state.titles.push(text);
           if (!opened) {
             opened = true;
@@ -535,7 +559,7 @@ async function settingsCommand(
           await change(harness);
           harness.handleInput("\u0003");
         }
-        return await harness.resultPromise;
+        return await running;
       } finally {
         harness.dispose();
       }
@@ -562,7 +586,7 @@ for (const action of ["current", "another", "all"] as const) {
     try {
       await state.run();
       assert.match(state.titles.join("\n"), /Codex companion usage is disabled/);
-      assert.ok(!requests.some((url) => url.endsWith("/apps")));
+      assert.ok(!requests.some((url) => url === "https://chatgpt.com/backend-api/wham/usage/chatpass/apps"));
       if (action !== "all") assert.deepEqual(requests, []);
       else assert.ok(requests.length > 0);
     } finally {
@@ -638,10 +662,10 @@ for (const boundary of ["normal", "cancel-after-publication", "dispose-after-pub
     });
     let observedSignal: AbortSignal | undefined;
     const originalUpdate = state.runtime.update;
-    let activeHarness: ReturnType<typeof createCustomSelectorHarness> | undefined;
+    let activeHarness: SettingsHarness | undefined;
     let delayed = false;
     let disabled = false;
-    let cleared = false;
+    let publicationBoundary = -1;
     const publications = vi.spyOn(state.context.ctx.ui, "setStatus");
     const lateFetch = vi.fn(async (_url: string, init: RequestInit) => {
       observedSignal = init.signal ?? undefined;
@@ -660,6 +684,7 @@ for (const boundary of ["normal", "cancel-after-publication", "dispose-after-pub
       const saved = await originalUpdate(patch, signal);
       if (patch.openaiUseCodexUsage === false) {
         disabled = true;
+        publicationBoundary = publications.mock.calls.length;
         if (boundary === "cancel-after-publication") activeHarness?.handleInput("\u0003");
         if (boundary === "dispose-after-publication") activeHarness?.dispose();
       }
@@ -670,7 +695,6 @@ for (const boundary of ["normal", "cancel-after-publication", "dispose-after-pub
         activeHarness = harness;
         harness.handleInput("\r");
         await vi.waitFor(() => assert.equal(observedSignal?.aborted, true));
-        cleared = state.context.statuses.get("usage") === undefined;
         if (boundary === "off-on-cycle") {
           await originalUpdate({ openaiUseCodexUsage: true });
         }
@@ -679,7 +703,10 @@ for (const boundary of ["normal", "cancel-after-publication", "dispose-after-pub
       release();
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(disabled, true);
-      assert.equal(cleared, true);
+      assert.ok(publicationBoundary >= 0);
+      // Capture the clear event: the valid web-only status can already be restored
+      // before an asynchronous mock host resumes after cancellation or disposal.
+      assert.ok(publications.mock.calls.slice(publicationBoundary).some(([, text]) => text === undefined));
       assert.equal(observedSignal?.aborted, true);
       assert.equal(lateFetch.mock.calls.length, 1);
       assert.doesNotMatch(state.context.statuses.get("usage") ?? "", /80%|90%/);
@@ -782,7 +809,7 @@ for (const handoff of ["event", "cancel-after-publication", "dispose-after-publi
       await response;
       return new Response(JSON.stringify(apps));
     });
-    let activeHarness: ReturnType<typeof createCustomSelectorHarness> | undefined;
+    let activeHarness: SettingsHarness | undefined;
     vi.spyOn(state.runtime, "update").mockImplementation(async (patch, signal) => {
       if (patch.openaiUseCodexUsage === false && handoff === "event") {
         state.companion({ ...codex, access: access("rotated"), accountId: "rotated" });

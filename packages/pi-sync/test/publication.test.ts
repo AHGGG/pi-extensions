@@ -3,10 +3,14 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { test } from "vitest";
 import { createMockContext, createMockPi } from "../../../test/support.js";
 import { localConfigPath } from "../src/settings/config-file.js";
+import { withLock } from "../src/state/lock.js";
 import sync from "../src/sync.js";
+import { runRegisteredCommand } from "./daemon-test-helpers.js";
+import { withEngineFixtureHost } from "./engine-host.js";
 import { v3S3Settings as requiredConfig, snapshot, withTempHome } from "./helpers.js";
 import { S3ProbeHarness } from "./s3-probe-harness.js";
 
@@ -18,12 +22,13 @@ test("snapshot staging failure leaves the prior latest pointer active", async ()
   });
 });
 
-test("history failure reports the newly published snapshot as active and repairable", async () => {
+test("S3 history failure reports the active snapshot and directs users to a read", async () => {
   await withPublicationHarness({ failHistory: true }, async ({ counts, notifications }) => {
     assert.equal(counts.snapshotPuts, 1);
     assert.equal(counts.latestPuts, 1);
     assert.equal(counts.historyPuts, 1);
     assert.match(notifications(), /Remote snapshot is active, but history could not be updated/);
+    assert.match(notifications(), /History may not list this publication.*\/sync diff/u);
   });
 });
 
@@ -41,7 +46,7 @@ test("post-publication verification reports an observed competing head", async (
     assert.equal(counts.snapshotPuts, 1);
     assert.equal(counts.latestPuts, 1);
     assert.equal(counts.historyPuts, 0);
-    assert.match(notifications(), /changed immediately after push/i);
+    assert.match(notifications(), /changed immediately after push.*\/sync diff/iu);
   });
 });
 
@@ -124,10 +129,22 @@ async function withPublicationHarness(
     }) as typeof globalThis.fetch;
     try {
       const mock = createMockPi();
-      sync(mock.pi);
+      sync(mock.pi, {
+        loadSyncOperations: async () => {
+          const operations = await import("@narumitw/pi-sync-daemon/engine/sync/sync-operations");
+          return {
+            ...operations,
+            push: (
+              ctx: Parameters<typeof operations.push>[0],
+              options: Parameters<typeof operations.push>[1],
+              input?: Parameters<typeof operations.push>[2],
+            ) => withEngineFixtureHost(() => withLock("push", () => operations.push(ctx, options, input))),
+          };
+        },
+      });
       const { ctx, notifications } = createMockContext({ hasUI: true });
 
-      await mock.commands.get("sync")?.handler("push --yes --force", ctx);
+      await runRegisteredCommand(mock, ctx as ExtensionCommandContext, "push --yes --force");
 
       await assertions({
         counts,

@@ -1,28 +1,32 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { defineMenu, runMenu } from "@narumitw/pi-tui-kit";
-import { loadConfig } from "../settings/config.js";
-import { readLocalConfigObject } from "../settings/settings-store.js";
-import { ownRecord } from "../settings/settings-validation.js";
+import { configFromSettings, type createSettingsConfigView } from "../settings/config.js";
+import { readActiveLocalConfigDocumentForRepair } from "../settings/config-file.js";
+import type { AnySyncConfig } from "../settings/settings-types.js";
+import { ownRecord, validateSettingsDocument } from "../settings/settings-validation.js";
 import { throwIfAborted } from "../sync/signals.js";
 import { syncErrorGuidance } from "../sync/sync-error-guidance.js";
-import { syncIncludeSelection } from "../sync/sync-policy.js";
+import { captureMutationOwner } from "../sync/sync-local.js";
+import { syncIncludeSelection, syncSessionsSelected } from "../sync/sync-policy.js";
 import { safeTerminalText } from "./terminal-text.js";
 
-export async function countValidSyncSetups(setups: Record<string, unknown> | undefined, signal?: AbortSignal) {
-  let count = 0;
-  for (const name of Object.keys(setups ?? {})) {
+export async function hasAnotherSwitchableSetup(
+  view: ReturnType<typeof createSettingsConfigView>,
+  signal?: AbortSignal,
+) {
+  for (const name of view.setupNames) {
+    if (name === view.activeSetupName) continue;
     throwIfAborted(signal);
-    let valid = false;
     try {
-      await loadConfig(name);
-      valid = true;
+      await view.observe(name, signal);
     } catch {
-      // Invalid setups stay visible in management but are not switchable.
+      throwIfAborted(signal);
+      continue;
     }
     throwIfAborted(signal);
-    if (valid) count += 1;
+    return true;
   }
-  return count;
+  return false;
 }
 
 type SyncSetupActions = {
@@ -48,6 +52,15 @@ export async function showSyncSetups(
   actions: SyncSetupActions,
   signal?: AbortSignal,
 ): Promise<"exit" | undefined> {
+  const validateOwner = captureMutationOwner(ctx, signal);
+  const isCurrent = () => {
+    try {
+      validateOwner();
+      return true;
+    } catch {
+      return false;
+    }
+  };
   let selectedName: string | undefined;
   let exit = false;
   const nameById = new Map<string, string>();
@@ -85,7 +98,7 @@ export async function showSyncSetups(
         lines: state.selected?.detail ?? ["This sync setup no longer exists."],
         items: state.selected
           ? [
-              ...(!state.selected.name || state.selected.name === state.active || !state.selected.valid
+              ...(state.selected.name === state.active || !state.selected.valid
                 ? []
                 : [
                     {
@@ -125,8 +138,8 @@ export async function showSyncSetups(
         selectedName = nameById.get(itemId);
         return selectedName ? { kind: "to", screen: "detail" } : { kind: "rejected" };
       },
-      "make-current": async () => {
-        if (!selectedName) return { kind: "rejected" };
+      "make-current": async ({ state }) => {
+        if (!selectedName || !state.selected?.valid) return { kind: "rejected" };
         try {
           exit = (await actions.makeCurrent(selectedName, signal)) === "exit";
           return exit ? { kind: "close" } : { kind: "stay" };
@@ -144,8 +157,8 @@ export async function showSyncSetups(
         }
         return { kind: "stay" };
       },
-      remove: async () => {
-        if (!selectedName) return { kind: "rejected" };
+      remove: async ({ state }) => {
+        if (!selectedName || !state.selected || state.selected.removeUnavailable) return { kind: "rejected" };
         const name = selectedName;
         try {
           await actions.remove(name, signal);
@@ -163,25 +176,26 @@ export async function showSyncSetups(
     },
   });
   await runMenu(ctx, menu, {
-    getState: async () => loadSetupMenuState(selectedName, signal),
+    getState: ({ signal: loadSignal }) => loadSetupMenuState(selectedName, loadSignal),
     signal,
-    isCurrent: () => !signal?.aborted,
+    isCurrent,
   });
   return exit ? "exit" : undefined;
 }
 
 async function loadSetupMenuState(selectedName: string | undefined, signal?: AbortSignal): Promise<SetupMenuState> {
-  const raw = await readLocalConfigObject();
+  const document = await readActiveLocalConfigDocumentForRepair();
   throwIfAborted(signal);
-  const setups = ownRecord(raw?.syncSetups) ?? {};
-  const active = typeof raw?.activeSyncSetup === "string" ? raw.activeSyncSetup : undefined;
-  if (!selectedName || !ownRecord(setups[selectedName])) return { setups, active };
+  if (!document) return { setups: {} };
+  const raw = validateSettingsDocument(document.parsed);
+  const { syncSetups: setups, activeSyncSetup: active } = raw;
+  if (!selectedName || !Object.hasOwn(setups, selectedName)) return { setups, active };
   const setupCount = Object.keys(setups).length;
   const isCurrent = selectedName === active;
   let detail: string[];
   let valid = true;
   try {
-    const config = await loadConfig(selectedName);
+    const config = configFromSettings(raw, selectedName);
     throwIfAborted(signal);
     const selection = syncIncludeSelection(config.include);
     detail = [
@@ -189,12 +203,12 @@ async function loadSetupMenuState(selectedName: string | undefined, signal?: Abo
       `Storage connection: ${safeTerminalText(config.connectionName)}`,
       `Endpoint: ${storageEndpoint(config)}`,
       `Storage location: ${storageLocation(config)}`,
-      `Included content: ${selection.builtIns.length} built-in groups · ${selection.custom.length} extra paths`,
-      `Sessions: ${selection.sessions ? "On — privacy-sensitive" : "Off"}`,
+      config.scope
+        ? `Sync scope: Pi agent directory · ${config.exclude?.length ?? 0} exclusions · ${config.reinclude?.length ?? 0} exceptions`
+        : `Included content: ${selection.builtIns.length} built-in groups · ${selection.custom.length} extra paths`,
+      `Sessions: ${syncSessionsSelected(config) ? "On — privacy-sensitive" : "Off"}`,
       `Automatic sync: ${config.automatic ? "On" : "Off"}`,
       `Automatic transfer at startup: ${config.automaticTransfer ? "On — may upload, replace, or delete selected files; no reload" : "Off"}`,
-      `Agent mode: ${config.agentMode ? "On (experimental; autonomous merged sync)" : "Off"}`,
-      `Continuous sync: ${config.continuous ? (config.agentMode ? "On (experimental; recurring requests and transfers)" : "Saved On; paused until Agent mode is enabled") : "Off"}`,
       isCurrent
         ? "Edit included content and automatic sync in /sync → Settings."
         : "To edit included content or automatic sync, make this setup current, then open /sync → Settings.",
@@ -233,7 +247,7 @@ function setupSummary(value: unknown) {
   );
 }
 
-function storageEndpoint(config: Awaited<ReturnType<typeof loadConfig>>) {
+function storageEndpoint(config: AnySyncConfig) {
   switch (config.backend.type) {
     case "s3":
       return safeTerminalText(config.backend.profile.endpoint);
@@ -244,7 +258,7 @@ function storageEndpoint(config: Awaited<ReturnType<typeof loadConfig>>) {
   }
 }
 
-function storageLocation(config: Awaited<ReturnType<typeof loadConfig>>) {
+function storageLocation(config: AnySyncConfig) {
   switch (config.backend.type) {
     case "s3":
       return safeTerminalText(`${config.backend.destination.bucket}/${config.storagePath}`);

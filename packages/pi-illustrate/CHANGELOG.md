@@ -1,0 +1,43 @@
+# @narumitw/pi-illustrate
+
+## 0.2.4
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.2.3
+
+### Patch Changes
+
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
+## 0.2.2
+
+### Patch Changes
+
+- Updated dependencies [1cbb470]
+  - @narumitw/pi-tui-kit@0.71.0
+
+## 0.2.1
+
+### Patch Changes
+
+- 253ea89: Keep the settings save indicator from changing Pi's render rows when frames are reused.
+
+## 0.2.0
+
+### Minor Changes
+
+- 4f50aea: Add local SVG and Mermaid terminal previews, appearance-aware resizing, opt-in model images, and the `/illustrate` settings menu. Retry preview updates when the local render queue is full, preserve completed results at the preview cache limit, and account for rounded raster dimensions when capping resolution.
+
+### Patch Changes
+
+- 07f7e31: Avoid TUI redraws while a preview waits for render capacity. Keep redraws after a completed render or a permanent render error.
+- 08ad672: Reuse unchanged preview output so Pi can move and scroll fullscreen images without uploading the same PNG again. Include encoded image output in the session cache limit.
+
+## 0.1.0
+
+Initial local SVG and Mermaid terminal previews.

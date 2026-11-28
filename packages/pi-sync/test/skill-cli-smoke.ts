@@ -89,7 +89,8 @@ try {
       "--no-mcp",
       "--no-context-files",
       "--no-prompt-templates",
-      "--no-tools",
+      "--tools",
+      "read",
       "--offline",
       "--provider",
       "skill-smoke",
@@ -169,26 +170,47 @@ try {
   }, 30_000);
   assert.match(JSON.stringify(ready), /skill:configure-pi-sync/u);
   assert.match(JSON.stringify(ready), /"name":"sync"/u);
+  await send("set_auto_compaction", { enabled: false });
   async function prompt(message: string) {
     const settled = waitFor((record) => record.type === "agent_settled");
     await Promise.all([send("prompt", { message }), settled]);
   }
-  function latestUserMessage() {
+  function latestMessages() {
     const messages = requests.at(-1)?.messages;
     assert.ok(Array.isArray(messages));
-    const latest = messages.filter((message) => message.role === "user").at(-1);
+    return messages;
+  }
+  function latestUserMessage() {
+    const latest = latestMessages()
+      .filter((message) => message.role === "user")
+      .at(-1);
     assert.ok(latest);
     return JSON.stringify(latest);
   }
-  await prompt("Transport control prompt; do not call tools.");
+  function latestSystemPrompt() {
+    return JSON.stringify(latestMessages().filter(({ role }) => role === "system" || role === "developer"));
+  }
+  function assertSkillCatalog(systemPrompt: string) {
+    assert.match(systemPrompt, /<name>configure-pi-sync<\/name>/u);
+    assert.match(systemPrompt, /<description>Explain Pi Sync settings/u);
+    assert.doesNotMatch(systemPrompt, /Make and verify a clear, authorized local edit/u);
+  }
+  await prompt("How do I compare two Git branches without changing them?");
   assert.equal(requests.length, 1);
-  assert.doesNotMatch(
-    JSON.stringify(requests[0]),
-    /configure-pi-sync/u,
-    "manual-only metadata must not enter ordinary prompts",
-  );
-  const questions = [
-    "How do I set up Git without automatic sync?",
+  const systemPrompt = latestSystemPrompt();
+  assertSkillCatalog(systemPrompt);
+  await prompt("Where can I check which folders Pi Sync skips?");
+  assert.equal(requests.length, 2);
+  assert.equal(latestSystemPrompt(), systemPrompt, "ordinary turns must preserve the system prompt");
+  assert.doesNotMatch(latestUserMessage(), /<skill name=/u, "plain requests do not expand the skill eagerly");
+  const requestsToExpand = [
+    "Turn on debug logging in pi-sync.json.",
+    "An upgrade says my inactive setup still uses .syncignore. What should I do?",
+    "My old remote is ahead and uses snapshot version 7. Can I keep the data?",
+    "Pi Sync says an old recovery is pending. Should I remove the journal?",
+    "Keep npm/ local without changing my sync setup automatically.",
+    "Turn on Autonomous sync in my Selected paths setup.",
+    "Error: Agent directory changed or has an unsafe filesystem layout; no snapshot was collected.",
     "Where do I enter my WebDAV app password?",
     "What does ./ mean for R2 and S3?",
     "How do the four automatic controls differ?",
@@ -197,27 +219,35 @@ try {
     "Which version supports localFields, including an empty array?",
     "Which version supports mergeContent and partialSync?",
   ];
-  for (const question of questions) {
-    await prompt(`/skill:configure-pi-sync ${question}`);
+  for (const message of requestsToExpand) {
+    await prompt(`/skill:configure-pi-sync ${message}`);
     const request = latestUserMessage();
     assert.match(request, /<skill name=\\"configure-pi-sync/u);
-    assert.ok(request.includes(question));
-    assert.ok(request.includes("This skill provides guidance only"));
-    assert.ok(request.includes("Do not read, create, edit, validate, back up, or migrate"));
+    assert.ok(request.includes(message));
+    assert.ok(request.includes("Make and verify a clear, authorized local edit"));
+    assert.ok(request.includes("expected: documentFingerprint(document), next"));
+    assert.ok(request.includes("start with read-only local checks"));
+    assert.ok(request.includes("Recover after ignore-file support was removed"));
+    assert.ok(request.includes("Do not start or replace the daemon, downgrade packages, remove or rewrite settings"));
+    assert.ok(request.includes("needsUpgrade: false"));
+    assert.ok(request.includes("A schema-valid change is not proof of user review or consent"));
   }
   const beforeReload = requests.length;
   await send("prompt", { message: "/skill-smoke-reload" });
   const afterReload = await send("get_commands");
   assert.match(JSON.stringify(afterReload), /skill:configure-pi-sync/u);
   assert.equal(requests.length, beforeReload, "reload must not contact the provider");
+  await prompt("Where can I check which folders Pi Sync skips?");
+  assertSkillCatalog(latestSystemPrompt());
   await prompt("/skill:configure-pi-sync What changed after reload?");
-  assert.match(latestUserMessage(), /This skill provides guidance only/u);
+  assert.match(latestUserMessage(), /Make and verify a clear, authorized local edit/u);
   assert.match(latestUserMessage(), /What changed after reload\?/u);
   cli.stdin?.end();
   assert.equal(await exited, 0, stderr);
   clearTimeout(deadline);
   await assert.rejects(fs.stat(path.join(agentDir, "pi-sync.json")), { code: "ENOENT" });
   await assert.rejects(fs.stat(path.join(agentDir, "pi-sync.local.json")), { code: "ENOENT" });
+  await assert.rejects(fs.stat(path.join(agentDir, ".syncignore")), { code: "ENOENT" });
   await assert.rejects(fs.stat(path.join(agentDir, "pi-sync")), { code: "ENOENT" });
   assert.deepEqual(await fs.readdir(workspace), []);
   console.log(
@@ -225,10 +255,10 @@ try {
       result: "PASS",
       mode: "rpc",
       entry: "packages/pi-sync",
-      explicitQuestions: questions.length,
+      explicitRequests: requestsToExpand.length,
       localFixtureRequests: requests.length,
       externalProviderRequests: 0,
-      tools: "disabled",
+      tools: "read only; not called by fixture",
       privateSettingsCreated: false,
       syncStateCreated: false,
       publicContextReload: true,

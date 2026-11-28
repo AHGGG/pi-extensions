@@ -75,6 +75,25 @@ test("package bundles one focused pi-starship configuration skill", async () => 
   }
 });
 
+test("hosted skill workflow uses draft tools without changing the standalone publication contract", () => {
+  const skill = readFileSync(path.join(skillDirectory, "SKILL.md"), "utf8");
+  const hosted = skill.split("## Hosted preview-only chat\n")[1]?.split("## Choose the task path")[0] ?? "";
+  for (const rule of [
+    "never write or edit the active settings file",
+    "`read`, `write`, and `edit`",
+    "without `/reload`",
+    "Do not run or request the resolver",
+    "Only the user can choose",
+    "Save draft as profile action and enter its name",
+    "asks separately whether to apply the saved profile",
+    "declining keeps the profile without changing active settings",
+    "Closing or discarding before that user save does not save the preview",
+  ])
+    assert.ok(hosted.includes(rule));
+  assert.ok(skill.includes('node "$skill_dir/scripts/apply.mjs"'));
+  assert.ok(skill.includes('node "$skill_dir/scripts/validate.mjs"'));
+});
+
 test("skill answers from references or source and edits configuration safely", () => {
   const skill = readFileSync(path.join(skillDirectory, "SKILL.md"), "utf8");
   for (const contract of [
@@ -185,6 +204,17 @@ test("skill references own the detailed public configuration guidance", () => {
     "## 📐 Layout and lifecycle",
   ]) {
     assert.equal(readme.includes(movedHeading), false, `${movedHeading} must live in skill references`);
+  }
+});
+
+test("individual status reference examples validate without semantic warnings", () => {
+  const configuration = readFileSync(path.join(referencesDirectory, "configuration.md"), "utf8");
+  const section = configuration.split("### Individual extension statuses\n")[1]?.split("\n## ")[0];
+  assert.ok(section);
+  const examples = [...section.matchAll(/```toml\n([\s\S]*?)\n```/gu)];
+  assert.equal(examples.length, 2);
+  for (const example of examples) {
+    assert.deepEqual(validateConfigDocument("/reference/pi-starship.toml", example[1] ?? "").diagnostics, []);
   }
 });
 

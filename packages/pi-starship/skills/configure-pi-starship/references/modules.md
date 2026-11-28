@@ -27,8 +27,9 @@ Use this authoritative public reference whenever a question or change involves a
 | `activity` | `$symbol`, `$state`, `$tool`, `$count`, `$kind`, `$title`, `$text` | Extension UI waits, active tools, streaming, completion, or idle |
 | `context` | `$symbol`, `$percentage`, `$tokens`, `$window` | Context-window use |
 | `tokens` | `$symbol`, `$input`, `$output`, `$total` | Token totals |
+| `tokens_per_second` | `$symbol`, `$rate` | Latest completed assistant response's average output rate on the active branch; disabled by default |
 | `cache` | `$symbol`, `$rate`, `$read`, `$write` | Prompt-cache reads, writes, and latest hit rate; disabled by default |
-| `cost` | `$symbol`, `$cost`, `$subscription` | Session cost and optional `(sub)` marker |
+| `cost` | `$symbol`, `$cost`, `$subscription`, `$source` | Session cost, provider-total provenance, and optional `(sub)` marker |
 | `time` | `$symbol`, `$time` | Formatted clock; local `HH:mm` by default |
 | `turn` | `$symbol`, `$count` | User turn count |
 | `package` | `$symbol`, `$version`, `$source` | Direct project manifest version |
@@ -62,7 +63,10 @@ For exact default formats, symbols, enabled state, accepted style fields, displa
 ## Reachability and collection rules
 
 A module contributes work only when it is enabled and reachable from the root `format` directly or through `$all`.
-Reachability activates that module's collector at module scope, even when its module format references only `$symbol`.
+A valid root `${extension_status.<raw-key>}` also makes `extension_status` reachable without the aggregate variable; it reads Pi's existing status map, not a producer or collector.
+For that module, inspection uses the status expansions that participate in the layout, including individual-only layouts.
+See [individual extension statuses](configuration.md#individual-extension-statuses) for exact-key selection, aggregate exclusions, limits, and shared formatting.
+For modules with a collector, reachability activates it at module scope, even when the module format references only `$symbol`.
 Omitting a data variable does not prevent the package, deployment, cloud, or execution collectors from reading that reachable module's allowlisted files and environment metadata.
 Language project detection also runs at module scope. Version commands, requirement-file reads, and optional Python/Rust values are variable-gated, except for explicitly enabled Node.js/Go requirement styling as described below.
 The mise health, direnv status, Pixi version, and Terraform/OpenTofu version commands are likewise variable-gated, but their module-level detection and non-command metadata reads still occur when reachable.
@@ -206,8 +210,9 @@ These are inert labels, not evidence of cluster access or valid credentials.
 
 - During a blocking extension UI prompt, `activity` sets `$state` to `waiting`, `$kind` to the prompt kind, and `$title` to the sanitized bounded title or an empty string.
 - Prompt waiting takes precedence without losing the underlying tool, streaming, completed, or idle state, which returns when the prompt closes.
+- Active and completed tool names in `$tool` and `$text` are single-line display text: line separators become spaces, and terminal and direction controls are removed. Raw tool identities remain unchanged.
 - `tokens`, `cache`, and `cost` total every usage-bearing session entry, matching Pi's native footer.
-  This includes assistant messages, nested-LLM tool results, compactions, and branch summaries, including abandoned branches retained in the session.
+  This includes assistant messages, nested-LLM tool results, compactions, branch summaries, and standalone usage such as persisted cache warming, including abandoned branches retained in the session.
 - Cache `$read` and `$write` are cumulative.
   `$rate` uses only the latest assistant prompt with `cacheRead / (input + cacheRead + cacheWrite) * 100`.
   The module is empty when Pi has reported no cache reads or writes.
@@ -217,8 +222,42 @@ These are inert labels, not evidence of cluster access or valid credentials.
   Its default display hides values below 30%.
   Customize `[[context.display]]` when lower values should remain visible.
   The module name remains `context`, not `context_usage`.
+- Cost `$source` is `provider` only for a nonempty, finite total when every included usage record has a finite nonnegative `cost.total` and `cost.totalFromProvider === true`.
+  It is `unconfirmed` for catalog estimates, mixed provenance, older sessions, empty sessions, or missing totals.
+  Records without usage do not contribute.
+- `$cost` sums Pi's best available `cost.total` values, not estimated component costs.
+  Components remain catalog estimates and can differ from a provider total; these values do not establish exact prompt-cache savings.
+  Session-response costs are separate from account/key quotas and balances.
+- The default cost format and thresholds are unchanged.
+  To show provenance, set `[cost].format` to `'$cost $source( $subscription)'`.
 - Subscription-backed OAuth models and `kimi-coding` set cost `$subscription` to `(sub)`.
   The dollar value is usage cost, not proof of an amount billed under a subscription.
+
+### Tokens per second
+
+`tokens_per_second` shows the latest completed assistant response on the active branch, not cumulative session throughput.
+Enable it explicitly and include it in the root format, or use `$all` after enabling it:
+
+```toml
+format = "$model$tokens$tokens_per_second"
+
+[tokens_per_second]
+disabled = false
+format = "[$rate tok/s ]($style)"
+style = "bold cyan"
+```
+
+`$rate` is `usage.output / (durationMs / 1000)`, formatted to one decimal place; 85 output tokens over 2 seconds displays `42.5 tok/s`.
+The duration is Pi's recorded full-response duration, including request latency and thinking time, but not subsequent tool execution or time between responses.
+Output tokens use the provider's accounting, which can include reasoning tokens; this is not a visible-text estimate or a decode-only speed measurement.
+Responses ending with `stop`, `length`, or `toolUse` can supply a rate, including tool-calling responses before their tools finish.
+
+The latest completed response remains visible while a new response is streaming; partial usage is not estimated.
+A latest failed, aborted, pending, deferred, or untimed response hides the module instead of showing an older response's rate.
+Missing, nonfinite, or negative output counts, nonpositive or nonfinite durations, and nonfinite calculated rates also hide the module; valid zero output shows `0.0 tok/s`.
+Older sessions and some deferred results have no recorded duration.
+Resume, reload, fork, and tree navigation derive the value from the active branch, so abandoned-branch responses, tool results, compactions, branch summaries, and cache-warming usage do not supply the rate.
+This module does not change the cumulative accounting used by `tokens`, `cache`, or `cost`.
 
 ### Directory, Git, and environment contraction
 

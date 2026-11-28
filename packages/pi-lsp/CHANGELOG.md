@@ -1,5 +1,18 @@
 # @narumitw/pi-lsp
 
+## 0.49.12
+
+### Patch Changes
+
+- e484010: Include the existing package-root CHANGELOG.md in extension tarballs so Pi can show native update notices. Keep Changesets version headings and Pi's first-observation and collapseChangelog behavior unchanged.
+
+## 0.49.11
+
+### Patch Changes
+
+- 246a2cb: Advertise literal code-action support so language servers can resolve deferred fixes.
+- c6ee85e: Fix language-server command resolution and batch-file launching on Windows.
+
 ## 0.49.10
 
 ### Patch Changes

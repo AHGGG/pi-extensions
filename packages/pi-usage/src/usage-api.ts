@@ -23,6 +23,7 @@ const supportedProviders = new Set(usageAdapters().map((adapter) => adapter.id))
 // Potential normalized fields, not entitlement or the current auth mode. Native OpenAI can
 // optionally use companion app/plan quota windows, but does not expose Codex credit balance.
 const measurements: Readonly<Record<string, readonly UsageMeasurementV1[]>> = {
+  anthropic: ["quota", "spend"],
   baseten: ["spend"],
   openai: ["quota", "reset-time"],
   "openai-codex": ["quota", "balance", "reset-time"],
@@ -36,6 +37,7 @@ const measurements: Readonly<Record<string, readonly UsageMeasurementV1[]>> = {
   "kimi-coding": ["quota", "balance", "spend", "reset-time"],
   minimax: ["quota", "balance", "reset-time"],
   "minimax-cn": ["quota", "balance", "reset-time"],
+  mistral: ["quota", "reset-time"],
   moonshotai: ["balance"],
   "moonshotai-cn": ["balance"],
   zai: ["quota", "reset-time"],

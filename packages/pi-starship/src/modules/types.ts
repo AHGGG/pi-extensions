@@ -109,8 +109,10 @@ export interface StarshipRuntimeSnapshot {
     cacheRead: number;
     cacheWrite: number;
     cost: number;
+    costTotalFromProvider?: boolean;
     latestCacheHitRate?: number;
   };
+  tokensPerSecond?: number;
   usingSubscription: boolean;
   gitBranch: string | null;
   gitBranchDetails?: GitBranchSnapshot;

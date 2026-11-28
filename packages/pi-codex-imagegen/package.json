@@ -1,7 +1,7 @@
 {
   "name": "@narumitw/pi-codex-imagegen",
-  "version": "0.0.0",
-  "description": "Experimental Pi image generation through the Codex image endpoint, without a Codex agent.",
+  "version": "0.2.6",
+  "description": "Pi image generation through the Codex image endpoint, without a Codex agent.",
   "type": "module",
   "license": "MIT",
   "private": false,
@@ -17,6 +17,7 @@
     "src",
     "docs",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "pi": {
@@ -30,7 +31,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.66.0"
+    "@narumitw/pi-tui-kit": "^0.73.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

@@ -3,9 +3,14 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { syncBoth } from "@narumitw/pi-sync-daemon/engine/sync/sync-operations";
 import { createTuiHarness } from "@narumitw/pi-tui-kit/testing";
 import { test } from "vitest";
-import { createCustomSelectorHarness, createMockContext, createMockPi } from "../../../test/support.js";
+import {
+  createCustomSelectorHarness,
+  createMockContext,
+  createMockPi as createUnstartedMockPi,
+} from "../../../test/support.js";
 import {
   completeSyncArguments,
   parseOptions,
@@ -17,11 +22,11 @@ import {
 import { loadConfig, syncConfigReviewFingerprint } from "../src/settings/config.js";
 import { localConfigPath } from "../src/settings/config-file.js";
 import { readLocalConfigObject, updateLocalConfig } from "../src/settings/settings-store.js";
-import { syncBoth } from "../src/sync/sync-operations.js";
 import { BUILT_IN_SYNC_ROOTS, RemoteSelectionMismatchError } from "../src/sync/sync-policy.js";
 import sync from "../src/sync.js";
 import { showFileSelection } from "../src/ui/file-selection.js";
 import { v3S3Settings, withTempHome } from "./helpers.js";
+import { createRegisteredMockPi as createMockPi } from "./registered-fixture.js";
 import { contextUi, deferred, inspectionFixture, observeCheckCompletion } from "./startup-check-helpers.js";
 
 initTheme("dark", false);
@@ -39,7 +44,12 @@ test("sync command catalog and usage document setup-addressing routes", () => {
   assert.ok(SYNC_COMMANDS.some((command) => command.name === "use"));
   assert.match(usage(), /use <setup>/u);
   assert.match(usage(), /Version 1 and version 2 settings are unsupported/u);
-  assert.doesNotMatch(usage(), /`profiles`|`targets`|--target/u);
+  assert.doesNotMatch(
+    usage(),
+    /`profiles`|`targets`|--target|\/sync (status|doctor|config)|^Commands:.*\b(?:doctor|config)\b/mu,
+  );
+  assert.match(usage(), /\/sync daemon status/u);
+  assert.match(usage(), /\/sync → Settings/u);
   const readme = readFileSync(`${process.cwd()}/packages/pi-sync/README.md`, "utf8");
   for (const command of SYNC_COMMANDS) {
     assert.match(readme, new RegExp(`\\/sync ${command.name}\\b`, "u"));
@@ -69,9 +79,19 @@ test("--setup is canonical and --target is rejected by the breaking version 3 ro
 
 test("argument completion retains prior tokens and completes known setup names", () => {
   setSyncSetupCompletions(["home", "work"]);
-  assert.ok(completeSyncArguments("")?.some((item) => item.value === "status"));
-  assert.ok(completeSyncArguments("status --s")?.some((item) => item.value === "status --setup"));
-  assert.ok(completeSyncArguments("status --setup w")?.some((item) => item.value === "status --setup work"));
+  assert.ok(completeSyncArguments("")?.some((item) => item.value === "diff"));
+  assert.ok(completeSyncArguments("diff --s")?.some((item) => item.value === "diff --setup"));
+  assert.ok(completeSyncArguments("diff --setup w")?.some((item) => item.value === "diff --setup work"));
+  assert.deepEqual(
+    completeSyncArguments("daemon st")?.map(({ value }) => value),
+    ["daemon status"],
+  );
+  for (const retired of ["status", "doctor", "config"]) {
+    assert.ok(!completeSyncArguments("")?.some((item) => item.value === retired));
+    for (const suffix of ["", " ", " --s", " --setup ", " --setup w"]) {
+      assert.equal(completeSyncArguments(`${retired}${suffix}`), null);
+    }
+  }
   assert.ok(completeSyncArguments("conflicts --s")?.some((item) => item.value === "conflicts --setup"));
   assert.ok(completeSyncArguments("conflicts --setup w")?.some((item) => item.value === "conflicts --setup work"));
   assert.equal(completeSyncArguments("conflicts --force"), null);
@@ -143,15 +163,37 @@ test("migrate-state TUI cancellation leaves legacy state unchanged", async () =>
   });
 });
 
-test("print and JSON modes reject before relying on no-op UI output", async () => {
+test.each(["tui", "rpc"] as const)(
+  "%s rejects retired commands with migration advice before session readiness",
+  async (mode) => {
+    const mock = createUnstartedMockPi();
+    sync(mock.pi);
+    const { ctx, notifications } = createMockContext({ mode });
+    const command = mock.commands.get("sync");
+    assert.ok(command);
+    await command.handler(" status --setup work", ctx);
+    await command.handler("doctor --yes", ctx);
+    await command.handler("config --setup work", ctx);
+    assert.deepEqual(
+      notifications.map(({ level }) => level),
+      ["warning", "warning", "warning"],
+    );
+    assert.match(notifications[0]?.message ?? "", /\/sync status was retired.*\/sync diff.*Debug mode/u);
+    assert.match(notifications[1]?.message ?? "", /\/sync doctor was retired.*\/sync → Settings.*History/u);
+    assert.match(notifications[2]?.message ?? "", /\/sync config was retired.*\/sync → Settings/u);
+  },
+);
+
+test.each(["print", "json"] as const)("%s rejects before relying on no-op UI output", async (mode) => {
   const mock = createMockPi();
   sync(mock.pi);
-  const { ctx } = createMockContext({ hasUI: false, mode: "print" });
+  const { ctx, notifications } = createMockContext({ hasUI: false, mode });
   const command = mock.commands.get("sync");
   assert.ok(command);
-  await assert.rejects(async () => {
-    await command.handler("help", ctx);
-  }, /requires TUI or RPC mode/u);
+  for (const route of ["help", "status", "doctor", "config", "daemon status"]) {
+    await assert.rejects(async () => command.handler(route, ctx), /requires TUI or RPC mode/u);
+  }
+  assert.deepEqual(notifications, []);
 });
 
 test("RPC init creates a valid empty version 3 document", async () => {
@@ -370,16 +412,14 @@ test("a later direct command clears attention invalidated by local setup changes
     const { ctx, statuses, widgets } = createMockContext({ hasUI: true, mode: "tui" });
     await mock.commands.get("sync")?.handler("pull --yes --setup home", ctx);
     assert.match(statuses.get("sync") ?? "", /sync ⇕/u);
-    await updateLocalConfig((settings) => ({
-      ...settings,
-      syncSetups: {
-        ...settings.syncSetups,
-        home: {
-          ...settings.syncSetups.home,
-          sync: { ...settings.syncSetups.home.sync, include: ["models.json"] },
-        },
-      },
-    }));
+    await updateLocalConfig((settings) => {
+      const home = settings.syncSetups.home;
+      assert.ok(!home.sync.scope);
+      return {
+        ...settings,
+        syncSetups: { ...settings.syncSetups, home: { ...home, sync: { ...home.sync, include: ["models.json"] } } },
+      };
+    });
 
     await mock.commands.get("sync")?.handler("help", ctx);
 
@@ -535,10 +575,24 @@ test("startup selection mismatch stays passive until the user opens the manager"
         return undefined;
       },
     });
-    await mock.events.get("session_shutdown")?.[0]?.({ reason: "exit" }, shutdown.ctx);
+    const { pushSessionsOnShutdown } = await import("@narumitw/pi-sync-daemon/engine/sync/session-push");
+    await assert.rejects(
+      pushSessionsOnShutdown(
+        shutdown.ctx,
+        { ...parseOptions([]), signal: new AbortController().signal },
+        {
+          operations: async () =>
+            ({
+              push: async () => {
+                throw await selectionMismatch();
+              },
+            }) as never,
+        },
+      ),
+      /Remote-only: pi-starship\.toml/u,
+    );
+    await mock.events.get("session_shutdown")?.[0]?.({ reason: "reload" }, ctx);
     assert.equal(shutdownCustomCalls, 0);
-    assert.match(shutdown.notifications.at(-1)?.message ?? "", /session push skipped/u);
-    assert.match(shutdown.notifications.at(-1)?.message ?? "", /Remote-only: pi-starship\.toml/u);
     assert.equal(shutdown.widgets.get("sync:attention"), undefined);
     assert.equal(shutdown.statuses.get("sync"), undefined);
 
@@ -903,22 +957,23 @@ test("included-content save preserves a concurrent include change", async () => 
           editorVisits += 1;
           return editorVisits === 1 ? "settings.json" : undefined;
         }
-        await updateLocalConfig((current) => ({
-          ...current,
-          syncSetups: {
-            ...current.syncSetups,
-            home: {
-              ...current.syncSetups.home,
-              sync: { ...current.syncSetups.home.sync, include: ["models.json"] },
-            },
-          },
-        }));
+        await updateLocalConfig((current) => {
+          const home = current.syncSetups.home;
+          assert.ok(!home.sync.scope);
+          return {
+            ...current,
+            syncSetups: { ...current.syncSetups, home: { ...home, sync: { ...home.sync, include: ["models.json"] } } },
+          };
+        });
         return "Save changes";
       },
     });
     await showFileSelection(ctx, "home");
     assert.deepEqual((await readLocalConfigObject())?.syncSetups.home.sync.include, ["models.json"]);
-    assert.match(notifications.at(-1)?.message ?? "", /included content changed.*reopen/iu);
+    assert.match(
+      notifications.at(-1)?.message ?? "",
+      /Sync setup “home” changed while it was open; reopen it and review the current configuration/iu,
+    );
   });
 });
 
@@ -983,7 +1038,7 @@ test("unknown and trailing direct arguments fail observably without changing set
     const mock = createMockPi();
     sync(mock.pi);
     const { ctx, notifications } = createMockContext({ hasUI: true, mode: "rpc" });
-    await mock.commands.get("sync")?.handler("status trailing", ctx);
+    await mock.commands.get("sync")?.handler("diff trailing", ctx);
     assert.match(notifications.at(-1)?.message ?? "", /Unexpected argument/u);
     assert.deepEqual(readFileSync(localConfigPath()), before);
   });
@@ -1007,7 +1062,7 @@ test("unsupported settings pause startup automatic sync and remain unchanged", a
     await notified.promise;
     await mock.events.get("session_shutdown")?.[0]?.({ reason: "reload" }, ctx);
     const output = notifications.map((item) => item.message).join("\n");
-    assert.match(output, /startup check skipped|version 3 or 4 is required/u);
+    assert.match(output, /recovery required.*Unsupported pi-sync settings.*version 3 through 9/su);
     assert.doesNotMatch(output, /hidden/u);
     assert.deepEqual(readFileSync(localConfigPath()), bytes);
   });

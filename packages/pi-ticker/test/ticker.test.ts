@@ -3,7 +3,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteItem, Component } from "@earendil-works/pi-tui";
+import {
+  type AutocompleteItem,
+  type Component,
+  stripTerminalSequences,
+  type TuiMouseEvent,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
+import { EditorStatusWidget } from "@narumitw/pi-tui-kit/editor-status-widget";
 import { createRpcHarness } from "@narumitw/pi-tui-kit/testing";
 import { afterEach, test, vi } from "vitest";
 import type { SettingsWriter } from "../src/settings.js";
@@ -22,7 +29,7 @@ interface Command {
 }
 
 type Handler = (event: never, ctx: ExtensionContext) => unknown;
-type WidgetFactory = (_tui: never, theme: Theme) => Component;
+type WidgetFactory = (_tui: never, theme: Theme) => Component & { dispose?(): void };
 type WidgetRecord = [string, string[] | WidgetFactory | undefined, unknown?];
 
 const temporaryDirectories: string[] = [];
@@ -114,7 +121,7 @@ function successfulResponse(input: string | URL | Request): Promise<Response> {
   );
 }
 
-function render(record: WidgetRecord | undefined, width = 80): string[] | undefined {
+function render(record: WidgetRecord | undefined, width = 80): readonly string[] | undefined {
   if (!record) return undefined;
   const content = record[1];
   return typeof content === "function" ? content(undefined as never, identityTheme).render(width) : content;
@@ -145,6 +152,200 @@ test("starts empty without polling or showing a widget", async () => {
 
   await harness.emit("session_shutdown", current.ctx);
   assert.deepEqual(current.widgets.at(-1), [WIDGET_KEY, undefined, undefined]);
+});
+
+test("mounts the Kit widget with callback themes and keeps publication snapshots after polling", async () => {
+  vi.useFakeTimers();
+  const fetchMock = vi.fn(successfulResponse);
+  vi.stubGlobal("fetch", fetchMock);
+  const harness = createHarness();
+  const current = await createContext();
+  await writeFile(join(current.cwd, SETTINGS_FILE_NAME), '{"symbols":["NVDA"]}\n');
+
+  await harness.emit("session_start", current.ctx);
+  const loadingFactory = current.widgets.find((record) => typeof record[1] === "function")?.[1];
+  assert.equal(typeof loadingFactory, "function");
+  if (typeof loadingFactory !== "function") throw new Error("Missing loading widget");
+  const loadingWidget = loadingFactory(undefined as never, identityTheme);
+  const loadingFrame = loadingWidget.render(80);
+  assert.match(loadingFrame[0] ?? "", /Ticker · Updating…/u);
+  assert.doesNotMatch(loadingFrame.slice(1).join("\n"), /Stocks|Updating/u);
+
+  await vi.advanceTimersByTimeAsync(0);
+  const publication = current.widgets.at(-1);
+  assert.equal(publication?.[0], WIDGET_KEY);
+  assert.deepEqual(publication?.[2], { placement: "aboveEditor" });
+  const factory = publication?.[1];
+  if (typeof factory !== "function") throw new Error("Missing quote widget");
+  const calls: [string, string][] = [];
+  let color = "\u001b[31m";
+  const callbackTheme = {
+    fg: (role: string, text: string) => {
+      calls.push([role, text]);
+      return `${color}${text}\u001b[39m`;
+    },
+    bold: (text: string) => `\u001b[1m${text}\u001b[22m`,
+  } as unknown as Theme;
+  const widget = factory(undefined as never, callbackTheme);
+  assert.ok(widget instanceof EditorStatusWidget);
+  const frame = widget.render(80);
+  const plainFrame = frame.map(stripTerminalSequences);
+  assert.ok(plainFrame[0]?.includes(`Ticker · Updated ${new Date(Date.now()).toLocaleTimeString()}`));
+  assert.doesNotMatch(plainFrame.slice(1).join("\n"), /Stocks|Updated/u);
+  assert.ok(calls.some(([role]) => role === "muted"));
+  assert.ok(calls.some(([role]) => role === "accent"));
+  assert.ok(calls.some(([role]) => role === "text"));
+  assert.ok(calls.some(([role]) => role === "success"));
+  assert.ok(calls.some(([role]) => role === "dim"));
+  assert.ok(calls.some(([role, text]) => role === "borderMuted" && text.length > 0 && /^─+$/u.test(text)));
+  assert.match(plainFrame.join("\n"), /NVDA \$110\.00/);
+
+  color = "\u001b[36m";
+  widget.invalidate();
+  const recolored = widget.render(80);
+  assert.ok(recolored.every((line) => line.includes(color) && !line.includes("\u001b[31m")));
+  assert.deepEqual(recolored.map(stripTerminalSequences), plainFrame);
+  const narrow = widget.render(7);
+  assert.ok(narrow.every((line) => visibleWidth(line) <= 7));
+  assert.deepEqual(widget.render(0), [""]);
+  assert.deepEqual(widget.render(80).map(stripTerminalSequences), plainFrame);
+
+  fetchMock.mockImplementation(async () => new Response("unavailable", { status: 503 }));
+  await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+  assert.equal(fetchMock.mock.calls.length, 2);
+  assert.match(render(current.widgets.at(-1))?.join("\n") ?? "", /stale/);
+  assert.deepEqual(widget.render(80).map(stripTerminalSequences), plainFrame);
+  assert.deepEqual(loadingWidget.render(80), loadingFrame);
+  await harness.emit("session_shutdown", current.ctx);
+  assert.deepEqual(current.widgets.at(-1), [WIDGET_KEY, undefined, undefined]);
+  assert.equal(vi.getTimerCount(), 0);
+});
+
+function clickWidget(component: Component, event: TuiMouseEvent) {
+  component.handleMouse?.({ ...event, type: "press" });
+  component.render(event.width);
+  component.handleMouse?.({ ...event, type: "release" });
+  return component.handleMouse?.({ ...event, type: "click" });
+}
+
+test("whole-body blank-column clicks retain collapse through polling and restore current quotes", async () => {
+  vi.useFakeTimers();
+  const fetchMock = vi.fn(successfulResponse);
+  vi.stubGlobal("fetch", fetchMock);
+  const harness = createHarness();
+  const current = await createContext();
+  await writeFile(join(current.cwd, SETTINGS_FILE_NAME), '{"symbols":["NVDA"]}\n');
+  const mount = () => {
+    const factory = current.widgets.at(-1)?.[1];
+    if (typeof factory !== "function") throw new Error("Missing ticker widget");
+    return factory(undefined as never, identityTheme);
+  };
+  await harness.emit("session_start", current.ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  const first = mount();
+  const lines = first.render(100);
+  const event: TuiMouseEvent = {
+    type: "press",
+    button: "left",
+    x: 99,
+    y: lines.length - 1,
+    screenX: 99,
+    screenY: lines.length - 1,
+    width: 100,
+    height: lines.length,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  };
+  assert.deepEqual(clickWidget(first, event), { handled: true, render: true });
+  assert.equal(first.render(100).length, 1);
+  first.dispose?.();
+  fetchMock.mockImplementation(async (input) => {
+    const response = await successfulResponse(input);
+    return new Response((await response.text()).replace('"regularMarketPrice":110', '"regularMarketPrice":120'));
+  });
+  vi.advanceTimersByTime(POLL_INTERVAL_MS);
+  const loading = mount();
+  assert.equal(loading.render(100).length, 1);
+  assert.match(loading.render(100)[0] ?? "", /▸ Ticker · Updating…/u);
+  loading.dispose?.();
+  await vi.advanceTimersByTimeAsync(0);
+  const updated = mount();
+  assert.equal(updated.render(100).length, 1);
+  assert.ok(updated.render(100)[0]?.includes(`▸ Ticker · Updated ${new Date(Date.now()).toLocaleTimeString()}`));
+  assert.doesNotMatch(updated.render(100)[0] ?? "", /Updating|NVDA/u);
+  const collapsed = { ...event, y: 0, screenY: 0, height: updated.render(100).length };
+  assert.deepEqual(clickWidget(updated, collapsed), { handled: true, render: true });
+  assert.match(updated.render(100).join("\n"), /NVDA \$120\.00/u);
+  const narrow = updated.render(16);
+  assert.ok(narrow.length > lines.length, "narrow quotes have more body rows");
+  assert.deepEqual(
+    clickWidget(updated, {
+      ...event,
+      x: 15,
+      screenX: 15,
+      width: 16,
+      y: narrow.length - 1,
+      screenY: narrow.length - 1,
+      height: narrow.length,
+    }),
+    { handled: true, render: true },
+  );
+  assert.equal(updated.render(16).length, 1);
+  updated.dispose?.();
+  updated.dispose?.();
+  assert.equal(clickWidget(updated, collapsed), undefined);
+  await harness.command.handler("refresh", current.ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  const refreshed = mount();
+  assert.ok(refreshed.render(100).length > 1, "keyboard refresh expands the body");
+  clickWidget(refreshed, { ...collapsed, height: refreshed.render(100).length });
+  const replacement = { ...current.ctx, sessionManager: {} as ExtensionContext["sessionManager"] };
+  await harness.emit("session_start", replacement);
+  await vi.advanceTimersByTimeAsync(0);
+  assert.ok(mount().render(100).length > 1, "new session starts expanded");
+  await harness.emit("session_shutdown", replacement);
+  assert.equal(vi.getTimerCount(), 0);
+});
+
+test("aborts replaced requests and leaves no timers or late publications after shutdown", async () => {
+  vi.useFakeTimers();
+  const signals: AbortSignal[] = [];
+  const fetchMock = vi.fn<typeof fetch>((_input, init) => {
+    const signal = init?.signal;
+    assert.ok(signal);
+    signals.push(signal);
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const harness = createHarness();
+  assert.equal(vi.getTimerCount(), 0);
+  const current = await createContext();
+  await writeFile(join(current.cwd, SETTINGS_FILE_NAME), '{"symbols":["NVDA"]}\n');
+  await harness.emit("session_start", current.ctx);
+  assert.equal(signals.length, 1);
+  const replacement = {
+    ...current.ctx,
+    sessionManager: {} as ExtensionContext["sessionManager"],
+  } as ExtensionContext;
+  const replacing = harness.emit("session_start", replacement);
+  assert.equal(signals[0]?.aborted, true);
+  await replacing;
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1]?.aborted, false);
+  await harness.emit("session_shutdown", current.ctx);
+  assert.equal(signals[1]?.aborted, false);
+  await harness.emit("session_shutdown", replacement);
+  await harness.emit("session_shutdown", replacement);
+  assert.equal(signals[1]?.aborted, true);
+  assert.deepEqual(current.widgets.at(-1), [WIDGET_KEY, undefined, undefined]);
+  const publications = current.widgets.length;
+  await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS + REQUEST_TIMEOUT_MS);
+  assert.equal(fetchMock.mock.calls.length, 2);
+  assert.equal(current.widgets.length, publications);
+  assert.equal(vi.getTimerCount(), 0);
 });
 
 test("ignores project-local ticker settings", async () => {
@@ -273,7 +474,7 @@ test("keeps completed quotes when another symbol reaches the shared timeout", as
   const frame = render(current.widgets.at(-1))?.join("\n") ?? "";
   assert.match(frame, /NVDA \$110\.00/);
   assert.match(frame, /AAPL unavailable/);
-  assert.match(frame, /updated/);
+  assert.match(frame, /Ticker · Updated /u);
   await harness.emit("session_shutdown", current.ctx);
 });
 
@@ -288,19 +489,20 @@ test("keeps the last successful update time when every refresh request fails", a
   await harness.emit("session_start", current.ctx);
   await vi.waitFor(() => assert.equal(fetchMock.mock.calls.length, 1));
   await vi.waitFor(() => assert.match(render(current.widgets.at(-1))?.join("\n") ?? "", /NVDA \$110\.00/));
-  const successfulHeading = render(current.widgets.at(-1))?.find((line) => line.includes("updated"));
+  const successfulHeading = render(current.widgets.at(-1))?.[0];
   assert.ok(successfulHeading);
 
   now.mockReturnValue(1_700_000_060_000);
   fetchMock.mockImplementation(async () => new Response("unavailable", { status: 503 }));
   await harness.command.handler("refresh", current.ctx);
   await vi.waitFor(() => assert.match(render(current.widgets.at(-1))?.join("\n") ?? "", /NVDA .* stale/));
-  const failedHeading = render(current.widgets.at(-1))?.find((line) => line.includes("updated"));
+  const failedHeading = render(current.widgets.at(-1))?.[0];
   assert.equal(failedHeading, successfulHeading);
   await harness.emit("session_shutdown", current.ctx);
 });
 
 test("uses plain RPC widgets and rejects commands without a UI", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
   const fetchMock = vi.fn(successfulResponse);
   vi.stubGlobal("fetch", fetchMock);
   const harness = createHarness();
@@ -310,21 +512,41 @@ test("uses plain RPC widgets and rejects commands without a UI", async () => {
   await harness.emit("session_start", rpc.ctx);
   await vi.waitFor(() => assert.equal(fetchMock.mock.calls.length, 1));
   await vi.waitFor(() => assert.match(render(rpc.widgets.at(-1))?.join("\n") ?? "", /NVDA \$110\.00/));
-  assert.ok(Array.isArray(rpc.widgets.at(-1)?.[1]));
+  const quoteLines = rpc.widgets.at(-1)?.[1];
+  assert.ok(Array.isArray(quoteLines));
+  assert.deepEqual(quoteLines, [
+    `Stocks · updated ${new Date(Date.now()).toLocaleTimeString()}`,
+    "NVDA $110.00 +10.00 (+10.00%)",
+  ]);
+  const savedLines = [...quoteLines];
+  fetchMock.mockImplementation(async () => new Response("unavailable", { status: 503 }));
+  await harness.command.handler("refresh", rpc.ctx);
+  await vi.waitFor(() => assert.match(render(rpc.widgets.at(-1))?.join("\n") ?? "", /stale/));
+  assert.deepEqual(quoteLines, savedLines);
+  for (const [key, content, options] of rpc.widgets) {
+    assert.equal(key, WIDGET_KEY);
+    if (content === undefined) continue;
+    assert.ok(Array.isArray(content));
+    assert.deepEqual(options, { placement: "aboveEditor" });
+    assert.ok(content.every((line) => line === stripTerminalSequences(line) && !line.includes("─")));
+  }
+  assert.ok(rpc.widgets.some((record) => Array.isArray(record[1]) && record[1][0] === "Stocks · updating"));
   await harness.command.handler("help", rpc.ctx);
   assert.match(rpc.notifications.at(-1)?.[0] ?? "", /Usage: \/ticker.*reset/);
   await harness.emit("session_shutdown", rpc.ctx);
 
   fetchMock.mockClear();
-  const json = await createContext("json");
-  await harness.emit("session_start", json.ctx);
-  assert.equal(fetchMock.mock.calls.length, 0);
-  assert.equal(json.widgets.length, 0);
-  await assert.rejects(harness.command.handler("help", json.ctx), /requires TUI or RPC mode/);
-  await assert.rejects(harness.command.handler("NVDA", json.ctx), /requires TUI or RPC mode/);
-  assert.equal(json.notifications.length, 0);
-  await assert.rejects(readFile(join(json.cwd, SETTINGS_FILE_NAME)), { code: "ENOENT" });
-  await harness.emit("session_shutdown", json.ctx);
+  for (const mode of ["print", "json"] as const) {
+    const context = await createContext(mode);
+    await harness.emit("session_start", context.ctx);
+    assert.equal(fetchMock.mock.calls.length, 0);
+    assert.equal(context.widgets.length, 0);
+    await assert.rejects(harness.command.handler("help", context.ctx), /requires TUI or RPC mode/);
+    await assert.rejects(harness.command.handler("NVDA", context.ctx), /requires TUI or RPC mode/);
+    assert.equal(context.notifications.length, 0);
+    await assert.rejects(readFile(join(context.cwd, SETTINGS_FILE_NAME)), { code: "ENOENT" });
+    await harness.emit("session_shutdown", context.ctx);
+  }
 });
 
 test("waits for queued saves before a replacement session loads settings", async () => {

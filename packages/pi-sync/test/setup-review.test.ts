@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { test } from "vitest";
-import { createMockContext, createMockPi } from "../../../test/support.js";
+import { createMockContext } from "../../../test/support.js";
 import { loadConfig } from "../src/settings/config.js";
 import { localConfigPath } from "../src/settings/config-file.js";
 import { saveOnSwitch, useSyncSetup } from "../src/sync/setup-switch.js";
@@ -69,7 +69,7 @@ for (const originalPolicy of ["switch-only", "ask-before-pull", "pull-after-swit
       writeFileSync(localConfigPath(), JSON.stringify(settings), { mode: 0o600 });
       assert.equal((await loadConfig()).setupName, "home");
       assert.equal((await loadConfig("work")).setupName, "work");
-      const { ctx, notifications } = createMockContext({ hasUI: true, mode: "rpc" });
+      const { ctx } = createMockContext({ hasUI: true, mode: "rpc" });
       await saveOnSwitch("switch-only");
       let pulls = 0;
       await useSyncSetup(ctx, "work", async () => {
@@ -78,11 +78,6 @@ for (const originalPolicy of ["switch-only", "ask-before-pull", "pull-after-swit
       });
       assert.equal(pulls, 0);
       assert.equal((await loadConfig()).setupName, "work");
-      const { default: sync } = await import("../src/sync.js");
-      const mock = createMockPi();
-      sync(mock.pi);
-      await mock.commands.get("sync")?.handler("config", ctx);
-      assert.ok(notifications.some(({ message }) => message.includes("sync setup: work")));
       const selections: string[][] = [];
       const menuContext = createMockContext({
         hasUI: true,

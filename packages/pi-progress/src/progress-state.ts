@@ -71,7 +71,10 @@ export const ProgressParameters = Type.Object(
       Type.Object(
         {
           text: progressTextSchema,
-          status: StringEnum(PROGRESS_STATUSES, { description: "The step's current status" }),
+          // Keep TypeBox inference in direct imports as well as Pi's Jiti compatibility view.
+          status: Type.Unsafe<ProgressStatus>(
+            StringEnum(PROGRESS_STATUSES, { description: "The step's current status" }),
+          ),
         },
         { additionalProperties: false },
       ),
@@ -624,6 +627,12 @@ function hasLeadingSummary(messages: ContextEvent["messages"], boundary: number)
 }
 
 // Preserve the historical cluster-counting rules for both legacy decoding and current input.
+export function progressTextLength(value: string): number {
+  let count = 0;
+  for (let index = 0; index < value.length; count++) index = nextGraphemeClusterIndex(value, index);
+  return count;
+}
+
 function hasMaxGraphemeLength(value: string, maximum: number): boolean {
   let count = 0;
   let index = 0;

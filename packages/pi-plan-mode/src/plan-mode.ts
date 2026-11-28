@@ -9,6 +9,7 @@ import type {
   InputEvent,
   InputSource,
 } from "@earendil-works/pi-coding-agent";
+import type { EditorStatusWidgetState } from "@narumitw/pi-tui-kit/editor-status-widget";
 import { completePlanArguments } from "./command.js";
 import {
   normalizePlanModeCompletion,
@@ -16,10 +17,20 @@ import {
   PLAN_MODE_COMPLETE_TOOL_NAME,
   planModeCompleted,
   renderPlanModeCompletion,
+  validatePlanText,
 } from "./completion-tool.js";
+import {
+  DRAFT_CONTRACT_TYPE,
+  type DraftAuthorization,
+  hasHistoricalDraftGrant,
+  hasStandaloneAssistantToolCall,
+  reconcileDraftContract,
+} from "./draft-contract.js";
 import { isStaleExtensionContextError } from "./extension-runtime.js";
 import {
   createFinalizationRequestCoordinator,
+  DISCUSSION_FINALIZE_PLAN_PROMPT,
+  draftFinalizationPrompt,
   FINALIZE_PLAN_PROMPT,
   type FinalizationRunOutcome,
   RETRY_FINALIZE_PLAN_PROMPT,
@@ -35,6 +46,8 @@ import {
   createImplementationRetentionCoordinator,
   implementationRetentionPreview,
 } from "./implementation-retention.js";
+import { INTERACTION_CONTRACT_MESSAGE_TYPE } from "./interaction-contract.js";
+import { createInteractionCoordinator } from "./interaction-coordinator.js";
 import {
   invalidPlanMessage,
   latestAssistantStopReason,
@@ -51,15 +64,18 @@ import {
   reconcileModeContract,
 } from "./mode-contract.js";
 import { createPlanActionController, type FreshImplementationTiming } from "./plan-action-controller.js";
+import { createPlanDraftController, DRAFT_TOOL_NAMES, isActiveNativeDraftTool } from "./plan-draft.js";
 import { createPlanExportController } from "./plan-export-controller.js";
+import { createPlanPaneController } from "./plan-pane.js";
+import { createPlanPaneShortcut } from "./plan-pane-shortcut.js";
 import {
   clearPlanModeUi,
   planModeStatusText as formatPlanModeStatusText,
   showStoredPlan,
   updatePlanModeUi,
 } from "./presentation.js";
+import { renderPlanModeQuestionCall, renderPlanModeQuestionResult } from "./question-renderer.js";
 import {
-  answerPlanModeQuestions,
   normalizePlanModeQuestionParams,
   PLAN_MODE_QUESTION_PARAMS,
   PLAN_MODE_QUESTION_TOOL_NAME,
@@ -71,6 +87,8 @@ import {
   awaitPlanModeSettingsWrites,
   configuredImplementationPlanRetention,
   configuredPlanModeToggleShortcut,
+  configuredPlanPane,
+  configuredPlanPaneWidthRatio,
   configuredThinkingLevel,
   type ImplementationPlanRetention,
   type PlanModeSettings,
@@ -87,6 +105,7 @@ import {
   type PlanModeWorkflowToolPolicy,
   restorePlanModeState,
 } from "./state.js";
+import { createPlanModeStatePersistence } from "./state-persistence.js";
 import { planModeToolAvailability } from "./tool-availability.js";
 import {
   canSelectToolInPlanMode,
@@ -106,12 +125,15 @@ import { WorkflowMutex, type WorkflowMutexOwner } from "./workflow-mutex.js";
 const STATE_ENTRY_TYPE = "plan-mode-state";
 const PROPOSED_PLAN_MESSAGE_TYPE = "proposed-plan";
 const RECOVERED_RUNTIME_ADMISSION_INPUT_MESSAGE_TYPE = "plan-mode-recovered-input";
+const PLAN_ENABLED_NOTIFICATION =
+  "Plan mode enabled. Project files remain read-only; a managed draft may be available.";
 const BLOCKED_MUTATING_TOOLS = new Set(["edit", "write", "update_plan"]);
 const DEFAULT_TOOLS = ["read", "bash", "edit", "write"];
 interface ReadyPresentationIntent {
   nonce: number;
   plan: string;
   source: PlanCompletionSource;
+  showMenu: boolean;
 }
 interface DeferredFreshImplementation {
   ctx: ExtensionContext;
@@ -163,6 +185,21 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   let workflowOwner: WorkflowMutexOwner | undefined;
   let currentSession: object | undefined;
   let currentSessionContext: ExtensionContext | undefined;
+  let shutdownStarted = false;
+  let shutdownTask: Promise<void> | undefined;
+  let widgetState: EditorStatusWidgetState = { collapsed: false };
+  const planPane = createPlanPaneController();
+  const ownsPlanPane = (ctx: ExtensionContext) =>
+    !shutdownStarted && currentSession === ctx.sessionManager && state.enabled && workflowMutex.isOwner(workflowOwner);
+  const paneShortcut = createPlanPaneShortcut(
+    pi,
+    (ctx) => {
+      if (ownsPlanPane(ctx)) planPane.toggle(ctx.sessionManager);
+    },
+    (ctx, data, canToggle) => ownsPlanPane(ctx) && planPane.handleInput(ctx.sessionManager, data, canToggle),
+  );
+  let liveCompletion: { session: ExtensionContext["sessionManager"]; toolCallId: string; plan: string } | undefined;
+  const draft = createPlanDraftController();
   let interactiveUiPromise: Promise<InteractiveUi> | undefined;
   const loadInteractiveUi = () => {
     if (dependencies.loadInteractiveUi) return dependencies.loadInteractiveUi();
@@ -177,6 +214,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   const explicitPlanModeSettingsPath = dependencies.settingsPath;
   let state: PlanModeState = { enabled: false, awaitingAction: false };
   let settings: PlanModeSettings = { thinkingLevel: "inherit" };
+  let paneWidthSaves: { pending?: { ratio: number } } = {};
   let startupToggleShortcut: ReturnType<typeof configuredPlanModeToggleShortcut>;
   let shortcutInitialized = false;
   let workflowAllowedToolNames: string[] | undefined;
@@ -184,6 +222,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   let publishedContractMode: PlanModeContract | undefined;
   let modeContractsRelevant = false;
   let readyPresentationIntent: ReadyPresentationIntent | undefined;
+  let readyMenuController = new AbortController();
   let latestCommandContext: ExtensionCommandContext | undefined;
   let stagedFreshImplementation: DeferredFreshImplementation | undefined;
   const deferredFreshHandoff = createDeferredFreshHandoffCoordinator();
@@ -197,9 +236,41 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   let menuController = new AbortController();
   let settingsWatch: ReturnType<typeof watch> | undefined;
   let settingsReloadTimer: ReturnType<typeof setTimeout> | undefined;
+  let settingsReadRevision = 0;
   const implementationRetention = createImplementationRetentionCoordinator();
   const finalizationRequest = createFinalizationRequestCoordinator();
-  const persistState = () => pi.appendEntry<PlanModeState>(STATE_ENTRY_TYPE, state);
+  const statePersistence = createPlanModeStatePersistence(STATE_ENTRY_TYPE, (snapshot) =>
+    pi.appendEntry<PlanModeState>(STATE_ENTRY_TYPE, snapshot),
+  );
+  const persistState = () => statePersistence.persist(state, currentSessionContext?.sessionManager.getBranch() ?? []);
+  const interaction = createInteractionCoordinator(pi, {
+    getState: () => state,
+    setState: (next) => {
+      state = next;
+    },
+    persistState,
+    captureCurrent: (ctx) => {
+      const session = ctx.sessionManager;
+      const generation = workflowGeneration;
+      const sessionGeneration = menuGeneration;
+      const owner = workflowOwner;
+      return () =>
+        currentSession === session &&
+        generation === workflowGeneration &&
+        sessionGeneration === menuGeneration &&
+        !menuController.signal.aborted &&
+        workflowMutex.isOwner(owner);
+    },
+    clearReadyIntent: () => {
+      invalidateReadyMenu();
+      readyPresentationIntent =
+        readyPresentationIntent?.source === "legacy_proposed_plan"
+          ? { ...readyPresentationIntent, showMenu: false }
+          : undefined;
+    },
+    resetFinalization: () => finalizationRequest.reset(),
+    updateUi,
+  });
   const planExports = createPlanExportController({
     getState: () => state,
     getSettings: () => settings,
@@ -226,6 +297,9 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     settings: showSettings,
     save: savePlanForLater,
     stay: updateUi,
+    toggleInteraction: (ctx) => {
+      interaction.toggle(ctx);
+    },
     exitReady: (ctx) => {
       if (exitPlanMode(ctx)) {
         ctx.ui.notify("Plan mode disabled. Proposed plan discarded.", "info");
@@ -242,7 +316,9 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     description:
       "Ask one to three structured questions only when the latest effective Plan contract explicitly says /plan mode is active. Tool visibility alone does not activate Plan mode. Never call for ordinary planning requests, the writing-plans skill, roadmaps, checklists, or plan-file work.",
     parameters: PLAN_MODE_QUESTION_PARAMS,
-    async execute(_toolCallId, params: unknown, _signal, _onUpdate, ctx) {
+    renderCall: renderPlanModeQuestionCall,
+    renderResult: renderPlanModeQuestionResult,
+    async execute(toolCallId, params: unknown, signal, _onUpdate, ctx) {
       if (!state.enabled || !workflowMutex.isOwner(workflowOwner)) {
         return planModeQuestionCancelled(
           [],
@@ -257,6 +333,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       }
       finalizationRequest.satisfy();
 
+      if (interaction.questionsPaused()) return interaction.answer(toolCallId, parsed.questions, ctx, signal);
       if (!ctx.hasUI) {
         return planModeQuestionCancelled(
           parsed.questions,
@@ -265,16 +342,12 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
         );
       }
 
-      const sessionGeneration = menuGeneration;
-      const questionWorkflowGeneration = workflowGeneration;
-      const questionOwner = workflowOwner;
-      return answerPlanModeQuestions(parsed.questions, ctx, {
-        isCurrent: () =>
-          sessionGeneration === menuGeneration &&
-          questionWorkflowGeneration === workflowGeneration &&
-          workflowMutex.isOwner(questionOwner),
-        isEnabled: () => state.enabled,
-      });
+      const resumePane = ownsPlanPane(ctx) ? planPane.pauseForQuestion() : undefined;
+      try {
+        return await interaction.answer(toolCallId, parsed.questions, ctx, signal);
+      } finally {
+        resumePane?.();
+      }
     },
   });
 
@@ -284,16 +357,49 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     description:
       "Submit a decision-ready plan only when the latest effective Plan contract explicitly says /plan mode is active, and call it alone as the final action. Tool visibility alone does not activate Plan mode. Never call for ordinary planning requests, the writing-plans skill, roadmaps, checklists, or plan-file work.",
     parameters: PLAN_MODE_COMPLETE_PARAMS,
-    renderResult: renderPlanModeCompletion,
-    async execute(_toolCallId, params: unknown, _signal, _onUpdate, ctx) {
-      if (!state.enabled || !workflowMutex.isOwner(workflowOwner)) {
+    renderResult(result, options, _theme, context) {
+      return renderPlanModeCompletion(result, options, context, (toolCallId, plan) => {
+        const completion = liveCompletion;
+        return (
+          completion !== undefined &&
+          completion.session === currentSession &&
+          completion.toolCallId === toolCallId &&
+          completion.plan === plan &&
+          state.enabled &&
+          state.awaitingAction &&
+          state.latestPlan === plan &&
+          state.latestPlanSource === PLAN_MODE_COMPLETE_TOOL_NAME &&
+          planPane.showsCompletedPlan(completion.session, plan)
+        );
+      });
+    },
+    async execute(toolCallId, params: unknown, signal, _onUpdate, ctx) {
+      if (
+        !state.enabled ||
+        currentSession !== ctx.sessionManager ||
+        shutdownStarted ||
+        !workflowMutex.isOwner(workflowOwner)
+      ) {
         throw new Error("plan_mode_complete is only available while Plan mode is active");
       }
-      const parsed = normalizePlanModeCompletion(params);
-      if (!parsed.ok) throw new Error(parsed.error);
-
-      acceptCompletedPlan(parsed.plan, PLAN_MODE_COMPLETE_TOOL_NAME, ctx);
-      return planModeCompleted(parsed.plan);
+      let plan: string;
+      if (managedDraft(ctx)) {
+        const isCurrent = captureDraftOwner(ctx);
+        const runSignal = signal ?? ctx.signal;
+        plan = await draft.snapshot(ctx.cwd, isCurrent, runSignal).catch(async (error: unknown) => {
+          if (isCurrent() && !runSignal?.aborted && !draft.hasPendingMutations())
+            await refreshDraftPreview(ctx, runSignal);
+          throw error;
+        });
+        if (!isCurrent()) throw new Error("Plan workflow changed while completing the draft.");
+      } else {
+        const parsed = normalizePlanModeCompletion(params);
+        if (!parsed.ok) throw new Error(parsed.error);
+        plan = parsed.plan;
+      }
+      acceptCompletedPlan(plan, PLAN_MODE_COMPLETE_TOOL_NAME, ctx);
+      if (ctx.mode === "tui" && ctx.hasUI) liveCompletion = { session: ctx.sessionManager, toolCallId, plan };
+      return planModeCompleted(plan);
     },
   });
 
@@ -311,7 +417,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
           return;
         }
         if (enterPlanMode(ctx)) {
-          ctx.ui.notify("Plan mode enabled. I will explore and plan, but not modify files.", "info");
+          ctx.ui.notify(PLAN_ENABLED_NOTIFICATION, "info");
         }
         return;
       }
@@ -379,6 +485,11 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
           "The interactive /plan menu is unavailable in print and JSON modes. Use /plan start or /plan <prompt>.",
         );
       }
+      // Opening the existing manager restores the summary without changing Plan mode.
+      if (ctx.mode === "tui" && widgetState.collapsed) {
+        widgetState.collapsed = false;
+        updateUi(ctx);
+      }
       if (!state.enabled) {
         if (state.activeImplementation && ctx.hasUI) {
           await showActivePlanMenu(ctx);
@@ -419,15 +530,18 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     ctx: ExtensionContext | undefined,
     showWarnings: boolean,
   ) => {
+    const revision = ++settingsReadRevision;
     const loadedSettings = await readPlanModeRuntimeSettings();
-    if (generation !== menuGeneration || menuController.signal.aborted) {
+    if (revision !== settingsReadRevision || generation !== menuGeneration || menuController.signal.aborted) {
       return undefined;
     }
-    settings =
-      loadedSettings.kind === "loaded"
-        ? loadedSettings.settings
-        : ({ thinkingLevel: "inherit" } satisfies PlanModeSettings);
-    if (!ctx || !showWarnings) return loadedSettings;
+    if (!showWarnings && loadedSettings.kind === "invalid") return loadedSettings;
+    settings = loadedSettings.kind === "loaded" ? loadedSettings.settings : { thinkingLevel: "inherit" };
+    if (!ctx) return loadedSettings;
+    if (!showWarnings) {
+      updatePlanPane(ctx);
+      return loadedSettings;
+    }
     if (loadedSettings.kind === "invalid") {
       ctx.ui.notify(`pi-plan-mode settings ignored: ${loadedSettings.reason}`, "warning");
     }
@@ -447,6 +561,8 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   };
 
   const schedulePlanModeSettingsReload = (generation: number) => {
+    if (generation !== menuGeneration || menuController.signal.aborted) return;
+    settingsReadRevision += 1;
     if (settingsReloadTimer) {
       clearTimeout(settingsReloadTimer);
       settingsReloadTimer = undefined;
@@ -455,6 +571,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       settingsReloadTimer = undefined;
       void applyPlanModeSettings(generation, currentSessionContext, false);
     }, 75);
+    settingsReloadTimer.unref?.();
   };
 
   const startPlanModeSettingsWatch = (generation: number) => {
@@ -479,11 +596,21 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   };
 
   pi.on("session_start", async (event, ctx) => {
+    draft.reset();
+    liveCompletion = undefined;
+    paneShortcut.disposeSession();
+    planPane.reset();
+    stopPlanModeSettingsWatch();
+    interaction.disposeSession();
+    invalidateReadyMenu();
     cancelDeferredFreshImplementation();
     const generation = ++menuGeneration;
     finalizationRequest.reset();
+    widgetState = { collapsed: false };
     currentSession = ctx.sessionManager;
     currentSessionContext = ctx;
+    shutdownStarted = false;
+    shutdownTask = undefined;
     workflowOwner = undefined;
     workflowMutex.bindSession(ctx.sessionManager);
     refreshStateBeforeFirstAgentStart = event.reason === "new";
@@ -497,17 +624,25 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     pendingWorkflowToolPolicy = undefined;
     implementationRetention.reset();
     settings = { thinkingLevel: "inherit" };
+    paneWidthSaves = {};
     const branch = ctx.sessionManager.getBranch();
     const restoredState = restorePlanModeState(branch, STATE_ENTRY_TYPE);
+    statePersistence.restore(restoredState);
     restoreModeContractTracking(branch, restoredState);
     state = { enabled: false, awaitingAction: false };
     await applyPlanModeSettings(generation, ctx, true);
     if (generation !== menuGeneration || menuController.signal.aborted) return;
     initializePlanModeShortcut();
+    interaction.startSession(ctx, startupToggleShortcut);
+    planPane.setPlanModeShortcut(startupToggleShortcut);
+    paneShortcut.startSession(ctx, startupToggleShortcut);
     startPlanModeSettingsWatch(generation);
     if (!installRestoredState(restoredState, ctx)) return;
     implementationRetention.restore(state.activeImplementation);
     updateUi(ctx);
+    const isCurrent = captureMenuLifecycle().isCurrent;
+    await refreshDraftPreview(ctx);
+    if (!isCurrent()) return;
     // A new session receives its setup entries after session_start, so its input gate refreshes
     // them. Resumed and forked sessions already have the intent and must apply it here because
     // extension-triggered custom-message turns bypass the user-input gates.
@@ -525,7 +660,10 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       return { cancel: true };
     }
     const target = ctx.sessionManager.getEntry(event.preparation.targetId);
-    if (target?.type !== "custom_message" || target.customType !== MODE_CONTRACT_MESSAGE_TYPE) {
+    if (
+      target?.type !== "custom_message" ||
+      (target.customType !== MODE_CONTRACT_MESSAGE_TYPE && target.customType !== INTERACTION_CONTRACT_MESSAGE_TYPE)
+    ) {
       return;
     }
     if (ctx.hasUI) {
@@ -551,15 +689,18 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     const branch = ctx.sessionManager.getBranch();
     const restoredState = restorePlanModeState(branch, STATE_ENTRY_TYPE);
     restoreModeContractTracking(branch, restoredState);
+    statePersistence.restore(restoredState);
     if (!installRestoredState(restoredState, ctx)) return;
     implementationRetention.restore(state.activeImplementation);
     startPlanModeSettingsWatch(menuGeneration);
     updateUi(ctx);
-    await applyPendingImplementationRuntime(ctx);
+    const isCurrent = captureMenuLifecycle().isCurrent;
+    await refreshDraftPreview(ctx);
+    if (isCurrent()) await applyPendingImplementationRuntime(ctx);
   });
 
   pi.on("thinking_level_select", (event) => {
-    if (!state.enabled || !state.appliedThinkingLevel) return;
+    if (shutdownStarted || !state.enabled || !state.appliedThinkingLevel) return;
     if (event.level !== state.appliedThinkingLevel) {
       state = {
         ...state,
@@ -571,7 +712,24 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     }
   });
 
-  pi.on("session_shutdown", async (_event, ctx) => {
+  pi.on("session_shutdown", (_event, ctx) => {
+    if (currentSession !== undefined && currentSession !== ctx.sessionManager) {
+      workflowMutex.unbindSession(ctx.sessionManager);
+      return;
+    }
+    shutdownTask ??= shutdownPlanModeSession(ctx);
+    return shutdownTask;
+  });
+
+  async function shutdownPlanModeSession(ctx: ExtensionContext) {
+    shutdownStarted = true;
+    draft.reset();
+    liveCompletion = undefined;
+    paneShortcut.disposeSession();
+    planPane.reset();
+    stopPlanModeSettingsWatch();
+    interaction.disposeSession();
+    invalidateReadyMenu();
     cancelDeferredFreshImplementation();
     const shutdownSession = ctx.sessionManager;
     const runtimeApplication =
@@ -592,7 +750,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       );
     }
     finalizationRequest.reset();
-    menuGeneration += 1;
+    const shutdownGeneration = ++menuGeneration;
     menuController.abort(new DOMException("Plan-mode session shut down", "AbortError"));
     readyPresentationIntent = undefined;
     latestCommandContext = undefined;
@@ -602,28 +760,36 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     workflowAllowedToolNames = undefined;
     pendingWorkflowToolPolicy = undefined;
     implementationRetention.reset();
+    const shutdownIsCurrent = () =>
+      shutdownGeneration === menuGeneration && (currentSession === undefined || currentSession === shutdownSession);
     if (runtimeApplication) await runtimeApplication.completion;
-    if (currentSession !== undefined && currentSession !== shutdownSession) {
-      workflowMutex.unbindSession(shutdownSession);
+    if (!shutdownIsCurrent()) {
+      if (currentSession !== shutdownSession) workflowMutex.unbindSession(shutdownSession);
       return;
     }
     await awaitPlanModeSettingsWrites(dependencies.settingsPath);
-    if (currentSession !== undefined && currentSession !== shutdownSession) {
-      workflowMutex.unbindSession(shutdownSession);
+    if (!shutdownIsCurrent()) {
+      if (currentSession !== shutdownSession) workflowMutex.unbindSession(shutdownSession);
       return;
     }
-    captureManualThinkingLevel();
-    persistState();
-    if (state.enabled) restoreThinkingLevel();
-    stopPlanModeSettingsWatch();
-    clearUi(ctx);
-    releaseWorkflowOwner();
-    workflowMutex.unbindSession(ctx.sessionManager);
-    if (currentSession === ctx.sessionManager) {
-      currentSession = undefined;
-      currentSessionContext = undefined;
+    try {
+      captureManualThinkingLevel();
+      persistState();
+    } finally {
+      try {
+        if (state.enabled) restoreThinkingLevel();
+      } finally {
+        clearUi(ctx);
+        releaseWorkflowOwner();
+        workflowMutex.unbindSession(ctx.sessionManager);
+        if (currentSession === ctx.sessionManager) {
+          currentSession = undefined;
+          currentSessionContext = undefined;
+          widgetState = { collapsed: false };
+        }
+      }
     }
-  });
+  }
 
   pi.on("tool_call", async (event, ctx) => {
     const requiredHelper =
@@ -640,6 +806,31 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
         block: true,
         reason: `Plan mode blocks tool '${event.toolName}' because workflow ownership is unavailable.`,
       };
+    }
+    if (managedDraft(ctx)) {
+      if (event.toolName === "write" || event.toolName === "edit") {
+        if (
+          !captureDraftOwner(ctx)() ||
+          state.awaitingAction ||
+          event.parentToolCallId ||
+          !isActiveNativeDraftTool(toolByName(event.toolName), new Set(safeGetActiveTools()))
+        ) {
+          return { block: true, reason: "Only direct, active Pi native tools may change an unfinished Plan draft." };
+        }
+        try {
+          draft.admit(event.toolCallId, event.input.path);
+          return;
+        } catch (error) {
+          return { block: true, reason: error instanceof Error ? error.message : "The draft path cannot be verified." };
+        }
+      }
+      if (
+        event.toolName === PLAN_MODE_COMPLETE_TOOL_NAME &&
+        (event.parentToolCallId ||
+          !hasStandaloneAssistantToolCall(ctx.sessionManager.getBranch(), event.toolCallId, event.toolName))
+      ) {
+        return { block: true, reason: "Call plan_mode_complete alone, directly, after the draft is ready." };
+      }
     }
     if (BLOCKED_MUTATING_TOOLS.has(event.toolName)) {
       return {
@@ -721,11 +912,32 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     }
   });
 
+  pi.on("tool_execution_end", async (event, ctx) => {
+    interaction.toolExecutionEnd(event.toolCallId, ctx);
+    if (
+      managedDraft(ctx) &&
+      (event.toolName === "write" || event.toolName === "edit") &&
+      draft.finish(event.toolCallId, event.isError, ctx.signal?.aborted === true)
+    ) {
+      await refreshDraftPreview(ctx, ctx.signal);
+    }
+  });
+
+  pi.on("ui_prompt_start", (_event, ctx) => {
+    interaction.promptChanged(true, ctx);
+  });
+  pi.on("ui_prompt_end", (_event, ctx) => {
+    interaction.promptChanged(false, ctx);
+  });
+
   pi.on("message_start", (event) => {
     if (
       state.enabled &&
+      interaction.mode() === "questions" &&
       event.message.role === "user" &&
-      messageTextContent(event.message).trim() === FINALIZE_PLAN_PROMPT
+      [FINALIZE_PLAN_PROMPT, draftFinalizationPrompt(FINALIZE_PLAN_PROMPT)].includes(
+        messageTextContent(event.message).trim(),
+      )
     ) {
       finalizationRequest.request(workflowGeneration);
     }
@@ -733,6 +945,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
 
   pi.on("context", async (event, ctx) => {
     resolvePendingWorkflowToolPolicy(ctx);
+    resolveDraftAdmission(ctx);
     const result = implementationRetention.transformContext(event.messages, state);
     if (result.clearActiveImplementationId) {
       clearActiveImplementation(result.clearActiveImplementationId, ctx);
@@ -741,7 +954,12 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       state.enabled || modeContractsRelevant
         ? reconcileModeContract(result.messages, state.enabled ? "plan" : "normal")
         : result.messages;
-    return { messages: messages as typeof event.messages };
+    const interacted = interaction.transformContext(messages, ctx);
+    const branch = ctx.sessionManager.getBranch();
+    const withDraft = reconcileDraftContract(interacted, branch, draftAuthorization(ctx, branch), (entry) =>
+      pi.appendEntry(DRAFT_CONTRACT_TYPE, entry),
+    );
+    return { messages: withDraft as typeof event.messages };
   });
 
   pi.on("input", async (event, ctx) => {
@@ -785,6 +1003,8 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     refreshStateForFirstPrompt(ctx);
     if (!state.enabled || !workflowMutex.isOwner(workflowOwner)) return;
     if (state.latestPlan || state.awaitingAction) {
+      liveCompletion = undefined;
+      invalidateReadyMenu();
       cancelDeferredFreshImplementation();
       readyPresentationIntent = undefined;
       state = {
@@ -802,9 +1022,11 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     if (!state.enabled || !workflowMutex.isOwner(workflowOwner)) return;
 
     const text = latestAssistantText(event.messages);
-    const parsedPlan = parseProposedPlan(text);
+    const parsedPlan = managedDraft(ctx) ? { kind: "absent" as const } : parseProposedPlan(text);
     if (parsedPlan.kind !== "valid") {
-      finalizationRequest.observeRunEnd(workflowGeneration, finalizationRunOutcome(event.messages));
+      if (interaction.mode() === "questions") {
+        finalizationRequest.observeRunEnd(workflowGeneration, finalizationRunOutcome(event.messages));
+      }
       if (parsedPlan.kind !== "absent") {
         ctx.ui.notify(invalidPlanMessage(parsedPlan.kind), "warning");
       }
@@ -818,12 +1040,22 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   pi.on("agent_settled", async (_event, ctx) => {
     const settledImplementationId = implementationRetention.implementationSettled(state.activeImplementation);
     if (settledImplementationId) clearActiveImplementation(settledImplementationId, ctx);
+    if (managedDraft(ctx) && draft.settle()) {
+      const isCurrent = captureDraftOwner(ctx);
+      await refreshDraftPreview(ctx);
+      if (!isCurrent()) return;
+    }
 
-    if (finalizationRequest.hasPendingRequest() && state.enabled && workflowMutex.isOwner(workflowOwner)) {
+    if (
+      interaction.mode() === "questions" &&
+      finalizationRequest.hasPendingRequest() &&
+      state.enabled &&
+      workflowMutex.isOwner(workflowOwner)
+    ) {
       if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
       const action = finalizationRequest.settle(workflowGeneration);
       if (action === "retry") {
-        if (sendPlanModeUserMessage(RETRY_FINALIZE_PLAN_PROMPT, ctx)) return;
+        if (sendPlanModeUserMessage(finalizePrompt(RETRY_FINALIZE_PLAN_PROMPT, ctx), ctx)) return;
         finalizationRequest.reset();
       }
       if (action === "failed") {
@@ -851,8 +1083,12 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
           { triggerTurn: false },
         );
       }
-      if (ctx.hasUI && completedPlanIsCurrent(intent)) {
-        await planActions.showReady(latestCommandContext ?? ctx);
+      if (intent.showMenu && ctx.hasUI && completedPlanIsCurrent(intent)) {
+        const controller = readyMenuController;
+        await planActions.showReady(latestCommandContext ?? ctx, {
+          signal: controller.signal,
+          isCurrent: () => completedPlanIsCurrent(intent) && interaction.mode() === "questions",
+        });
       }
       const request = stagedFreshImplementation;
       stagedFreshImplementation = undefined;
@@ -891,6 +1127,11 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       state = {
         ...state,
         enabled: true,
+        draft:
+          !toolPolicySelectionIsExplicit(candidate) && ctx.sessionManager.getSessionId?.()
+            ? { version: 1, workflowId: randomUUID(), sessionId: ctx.sessionManager.getSessionId(), status: "pending" }
+            : undefined,
+        interactionMode: "questions",
         awaitingAction: false,
         savedPlan: undefined,
         activeImplementation: undefined,
@@ -901,6 +1142,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       beginWorkflowToolPolicy();
       applyPlanThinkingLevel();
       persistState();
+      interaction.publish("questions");
       updateUi(ctx);
       return true;
     } catch (error: unknown) {
@@ -915,7 +1157,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     const wasEnabled = state.enabled;
     if (!enterPlanMode(ctx)) return;
     if (!wasEnabled) {
-      ctx.ui.notify("Plan mode enabled. I will explore and plan, but not modify files.", "info");
+      ctx.ui.notify(PLAN_ENABLED_NOTIFICATION, "info");
     }
     if (sendPlanModeUserMessage(prompt, ctx)) return;
     if (wasEnabled) return;
@@ -934,6 +1176,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     state = {
       ...state,
       enabled: false,
+      interactionMode: undefined,
       latestPlan: undefined,
       latestPlanSource: undefined,
       awaitingAction: false,
@@ -941,6 +1184,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       activeImplementation: undefined,
       pendingImplementationRuntime: undefined,
       workflowToolPolicy: undefined,
+      draft: undefined,
       manualThinkingLevel: undefined,
     };
     if (wasEnabled) {
@@ -993,7 +1237,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   }
 
   function acceptCompletedPlan(plan: string, source: PlanCompletionSource, ctx: ExtensionContext) {
-    const normalized = normalizePlanModeCompletion({ plan });
+    const normalized = validatePlanText(plan);
     if (!normalized.ok) {
       ctx.ui.notify(`Proposed plan is not ready: ${normalized.error}.`, "warning");
       persistState();
@@ -1009,19 +1253,31 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     ) {
       return;
     }
+    liveCompletion = undefined;
+    invalidateReadyMenu();
     state = {
       ...state,
       latestPlan: normalized.plan,
       latestPlanSource: source,
       awaitingAction: true,
     };
-    readyPresentationIntent = {
-      nonce: ++nextReadyPresentationNonce,
-      plan: normalized.plan,
-      source,
-    };
+    const showMenu = interaction.mode() === "questions";
+    readyPresentationIntent =
+      showMenu || source === "legacy_proposed_plan"
+        ? {
+            nonce: ++nextReadyPresentationNonce,
+            plan: normalized.plan,
+            source,
+            showMenu,
+          }
+        : undefined;
     persistState();
     updateUi(ctx);
+  }
+
+  function invalidateReadyMenu() {
+    readyMenuController.abort(new DOMException("Plan presentation superseded", "AbortError"));
+    readyMenuController = new AbortController();
   }
 
   function completedPlanIsCurrent(intent: ReadyPresentationIntent) {
@@ -1046,7 +1302,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     }
     if (savedPlanBlocksNewWorkflow(ctx, state.savedPlan !== undefined)) return;
     if (enterPlanMode(ctx)) {
-      ctx.ui.notify("Plan mode enabled. I will explore and plan, but not modify files.", "info");
+      ctx.ui.notify(PLAN_ENABLED_NOTIFICATION, "info");
     }
   }
 
@@ -1065,12 +1321,17 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       ctx.ui.notify("Plan mode is not active. Use /plan first.", "warning");
       return;
     }
+    if (interaction.mode() === "discussion") {
+      finalizationRequest.reset();
+      sendPlanModeUserMessage(finalizePrompt(DISCUSSION_FINALIZE_PLAN_PROMPT, ctx), ctx);
+      return;
+    }
     finalizationRequest.request(workflowGeneration);
-    if (!sendPlanModeUserMessage(FINALIZE_PLAN_PROMPT, ctx)) finalizationRequest.reset();
+    if (!sendPlanModeUserMessage(finalizePrompt(FINALIZE_PLAN_PROMPT, ctx), ctx)) finalizationRequest.reset();
   }
 
   function savePlanForLater(ctx: ExtensionContext) {
-    const plan = state.enabled ? state.latestPlan?.trim() : undefined;
+    const plan = state.enabled ? state.latestPlan : undefined;
     if (!plan) {
       const message = "No completed plan is available to save.";
       if (!ctx.hasUI) throw new Error(message);
@@ -1087,6 +1348,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     state = {
       ...state,
       enabled: false,
+      interactionMode: undefined,
       latestPlan: undefined,
       latestPlanSource: undefined,
       awaitingAction: false,
@@ -1094,6 +1356,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       activeImplementation: undefined,
       pendingImplementationRuntime: undefined,
       workflowToolPolicy: undefined,
+      draft: undefined,
       manualThinkingLevel: undefined,
     };
     restoreThinkingLevel();
@@ -1124,7 +1387,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
 
     const initialState = state;
     const savedPlan = initialState.enabled ? undefined : initialState.savedPlan;
-    const plan = (initialState.enabled ? initialState.latestPlan : savedPlan?.plan)?.trim();
+    const plan = initialState.enabled ? initialState.latestPlan : savedPlan?.plan;
     const source = initialState.enabled ? initialState.latestPlanSource : savedPlan?.source;
     if (!plan || !source || !menuIsCurrent()) return;
     stagedFreshImplementation = {
@@ -1200,7 +1463,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
 
   async function startImplementation(ctx: ExtensionContext) {
     const savedPlan = state.enabled ? undefined : state.savedPlan;
-    const initialPlan = (state.enabled ? state.latestPlan : savedPlan?.plan)?.trim();
+    const initialPlan = state.enabled ? state.latestPlan : savedPlan?.plan;
     if (!initialPlan) {
       ctx.ui.notify("Plan mode disabled. No proposed plan is available to implement.", "warning");
       return;
@@ -1218,7 +1481,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       if (!(await preflightSavedPlanImplementation(ctx, isCurrent))) return;
       if (!allowModeTransition(ctx, "start plan implementation")) return;
     }
-    const plan = (state.enabled ? state.latestPlan : savedPlan?.plan)?.trim();
+    const plan = state.enabled ? state.latestPlan : savedPlan?.plan;
     const source = (state.enabled ? state.latestPlanSource : savedPlan?.source) ?? "legacy_proposed_plan";
     if (!plan) return;
 
@@ -1234,6 +1497,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     state = {
       ...state,
       enabled: false,
+      interactionMode: undefined,
       latestPlan: undefined,
       latestPlanSource: undefined,
       awaitingAction: false,
@@ -1249,6 +1513,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
             retention,
           },
       workflowToolPolicy: undefined,
+      draft: undefined,
       manualThinkingLevel: undefined,
     };
     if (wasEnabled) {
@@ -1266,10 +1531,12 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     const sent = sendPlanModeUserMessage(handoff, ctx);
     if (!sent) {
       state = previousState;
+      if (managedDraft(ctx) && state.draft) draft.bind(state.draft);
       readyPresentationIntent = previousIntent;
       if (wasEnabled) {
         restoreWorkflowToolPolicy(state.workflowToolPolicy);
         publishModeContract("plan", ctx);
+        interaction.publish(interaction.mode());
         applyPlanThinkingLevel();
       }
       persistState();
@@ -1366,7 +1633,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       start: (signal) => {
         if (signal.aborted || !lifecycle.isCurrent()) return;
         if (enterPlanMode(ctx)) {
-          ctx.ui.notify("Plan mode enabled. I will explore and plan, but not modify files.", "info");
+          ctx.ui.notify(PLAN_ENABLED_NOTIFICATION, "info");
         }
       },
       startWithTools: (names, signal) => {
@@ -1402,7 +1669,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       settings: (signal) => showSettings(ctx, signal, lifecycle.isCurrent),
       startNew: () => {
         if (enterPlanMode(ctx)) {
-          ctx.ui.notify("Plan mode enabled. I will explore and plan, but not modify files.", "info");
+          ctx.ui.notify(PLAN_ENABLED_NOTIFICATION, "info");
         }
       },
       clear: () => {
@@ -1425,7 +1692,10 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
       startupToggleShortcut,
       onSaved: (saved) => {
         if (!isCurrent()) return;
+        settingsReadRevision += 1;
         settings = saved;
+        updatePlanPane(ctx);
+        if (settingsWatch) schedulePlanModeSettingsReload(menuGeneration);
       },
       ...(dependencies.readSettings
         ? { readSettings: async () => dependencies.readSettings?.() ?? { kind: "missing" } }
@@ -1443,6 +1713,11 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   }
 
   function advanceWorkflowGeneration() {
+    liveCompletion = undefined;
+    planPane.reset();
+    draft.reset();
+    interaction.reset();
+    invalidateReadyMenu();
     cancelDeferredFreshImplementation();
     workflowGeneration += 1;
     pendingWorkflowToolPolicy = undefined;
@@ -1480,6 +1755,88 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     const policy = state.workflowToolPolicy;
     if (!state.enabled || !policy) return new Set<string>();
     return new Set(policy.kind === "automatic" ? automaticPlanModeToolNames() : (policy.desiredNames ?? []));
+  }
+
+  function managedDraft(ctx: ExtensionContext) {
+    return (
+      state.enabled &&
+      !shutdownStarted &&
+      currentSession === ctx.sessionManager &&
+      state.workflowToolPolicy?.kind === "automatic" &&
+      state.draft?.status === "active" &&
+      state.draft.sessionId === ctx.sessionManager.getSessionId?.()
+    );
+  }
+
+  function captureDraftOwner(ctx: ExtensionContext) {
+    const lifecycle = captureMenuLifecycle();
+    const session = ctx.sessionManager;
+    const identity = managedDraft(ctx) ? state.draft : undefined;
+    return () =>
+      Boolean(
+        identity &&
+          !shutdownStarted &&
+          currentSession === session &&
+          state.enabled &&
+          state.draft === identity &&
+          lifecycle.isCurrent() &&
+          workflowMutex.isOwner(workflowOwner),
+      );
+  }
+
+  function resolveDraftAdmission(ctx: ExtensionContext) {
+    const identity = state.draft;
+    if (
+      !state.enabled ||
+      identity?.status !== "pending" ||
+      state.workflowToolPolicy?.resolved !== true ||
+      currentSession !== ctx.sessionManager ||
+      identity.sessionId !== ctx.sessionManager.getSessionId?.() ||
+      !workflowMutex.isOwner(workflowOwner)
+    )
+      return;
+    const active = new Set(safeGetActiveTools());
+    const tools = safeGetAllTools();
+    const admitted =
+      state.workflowToolPolicy.kind === "automatic" &&
+      workflowAllowedToolNames?.includes("read") &&
+      DRAFT_TOOL_NAMES.every((name) =>
+        isActiveNativeDraftTool(
+          tools.find((tool) => tool.name === name),
+          active,
+        ),
+      ) &&
+      draft.bind(identity);
+    const previousState = state;
+    state = { ...state, draft: admitted ? { ...identity, status: "active" } : undefined };
+    try {
+      persistState();
+    } catch (error) {
+      state = previousState;
+      draft.rollbackAdmission();
+      throw error;
+    }
+    updateUi(ctx);
+  }
+
+  function draftAuthorization(ctx: ExtensionContext, branch: readonly unknown[]): DraftAuthorization | undefined {
+    if (!state.enabled || currentSession !== ctx.sessionManager || !workflowMutex.isOwner(workflowOwner)) return;
+    if (!managedDraft(ctx)) {
+      const forkedDraft = state.draft && state.draft.sessionId !== ctx.sessionManager.getSessionId?.();
+      return forkedDraft || hasHistoricalDraftGrant(branch) ? { kind: "read-only" } : undefined;
+    }
+    const path = draft.path();
+    return path ? { kind: "managed", path } : { kind: "unavailable" };
+  }
+
+  function finalizePrompt(prompt: string, ctx: ExtensionContext) {
+    return managedDraft(ctx) ? draftFinalizationPrompt(prompt) : prompt;
+  }
+
+  async function refreshDraftPreview(ctx: ExtensionContext, signal?: AbortSignal) {
+    if (ctx.mode !== "tui" || !ctx.hasUI || !managedDraft(ctx)) return;
+    const isCurrent = captureDraftOwner(ctx);
+    if ((await draft.refresh(ctx.cwd, isCurrent, signal)) && isCurrent()) updatePlanPane(ctx);
   }
 
   function beginWorkflowToolPolicy() {
@@ -1523,10 +1880,12 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     updateUi(ctx);
   }
 
-  function toolPolicySelectionIsExplicit() {
+  function toolPolicySelectionIsExplicit(
+    selection: Pick<PlanModeState, "selectedToolNames" | "selectedToolKeys"> = state,
+  ) {
     return (
-      state.selectedToolNames !== undefined ||
-      state.selectedToolKeys !== undefined ||
+      selection.selectedToolNames !== undefined ||
+      selection.selectedToolKeys !== undefined ||
       settings.defaultPlanTools !== undefined
     );
   }
@@ -1670,6 +2029,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     implementationRetention.reset();
     const branch = ctx.sessionManager.getBranch();
     const restoredState = restorePlanModeState(branch, STATE_ENTRY_TYPE);
+    statePersistence.restore(restoredState);
     restoreModeContractTracking(branch, restoredState);
     if (!installRestoredState(restoredState, ctx)) return;
     implementationRetention.restore(state.activeImplementation);
@@ -1924,8 +2284,10 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
         pendingWorkflowToolPolicy = undefined;
       }
       if (policyChanged) persistState();
-      if (state.enabled) applyPlanThinkingLevel();
-      else if (wasEnabled) releaseWorkflowOwner();
+      if (state.enabled) {
+        applyPlanThinkingLevel();
+        if (managedDraft(ctx) && state.draft) draft.bind(state.draft);
+      } else if (wasEnabled) releaseWorkflowOwner();
       return true;
     } catch (error: unknown) {
       try {
@@ -1949,6 +2311,7 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
     previousOwner?: WorkflowMutexOwner,
   ) {
     const activatedOwner = workflowOwner;
+    interaction.reset();
     readyPresentationIntent = undefined;
     try {
       if (state.enabled) {
@@ -1973,6 +2336,8 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
 
   function bindWorkflowSessionIfNeeded(ctx: ExtensionContext) {
     if (currentSession === ctx.sessionManager) return;
+    planPane.reset();
+    widgetState = { collapsed: false };
     currentSession = ctx.sessionManager;
     workflowOwner = undefined;
     workflowMutex.bindSession(ctx.sessionManager);
@@ -2016,7 +2381,54 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   }
 
   function updateUi(ctx: ExtensionContext) {
-    updatePlanModeUi(ctx, state, formatToolSummary);
+    updatePlanModeUi(ctx, state, formatToolSummary, interaction.shortcutLabel(ctx), widgetState, managedDraft(ctx));
+    updatePlanPane(ctx);
+  }
+
+  function updatePlanPane(ctx: ExtensionContext) {
+    if (shutdownStarted || currentSession !== ctx.sessionManager) return;
+    const content = state.latestPlan ?? (managedDraft(ctx) ? draft.preview() : undefined);
+    planPane.update(
+      ctx,
+      state.enabled ? configuredPlanPane(settings) : "off",
+      content,
+      paneWidthSaves.pending?.ratio ?? configuredPlanPaneWidthRatio(settings),
+      (ratio) => void savePlanPaneWidth(ctx, ratio),
+    );
+  }
+
+  async function savePlanPaneWidth(ctx: ExtensionContext, ratio: number) {
+    if (
+      shutdownStarted ||
+      currentSession !== ctx.sessionManager ||
+      !state.enabled ||
+      !workflowMutex.isOwner(workflowOwner)
+    ) {
+      return;
+    }
+    const saves = paneWidthSaves;
+    const lifecycle = captureMenuLifecycle();
+    const request = { ratio };
+    saves.pending = request;
+    updatePlanPane(ctx);
+    const updateSettings = dependencies.updateSettings ?? updatePlanModeSettings;
+    try {
+      await updateSettings(
+        { planPaneWidthRatio: ratio },
+        explicitPlanModeSettingsPath ? { settingsPath: explicitPlanModeSettingsPath } : undefined,
+      );
+      if (paneWidthSaves !== saves || shutdownStarted) return;
+      settingsReadRevision += 1;
+      settings = { ...settings, planPaneWidthRatio: ratio };
+      if (settingsWatch) schedulePlanModeSettingsReload(menuGeneration);
+    } catch (error) {
+      if (paneWidthSaves !== saves || shutdownStarted || saves.pending !== request) return;
+      if (lifecycle.isCurrent())
+        ctx.ui.notify(`Unable to save Plan pane width: ${terminalErrorDetail(error)}.`, "warning");
+    }
+    if (saves.pending !== request) return;
+    delete saves.pending;
+    if (currentSessionContext) updatePlanPane(currentSessionContext);
   }
 
   function clearUi(ctx: ExtensionContext) {
@@ -2024,7 +2436,11 @@ export default function planMode(pi: ExtensionAPI, dependencies: PlanModeDepende
   }
 
   function planStatusText() {
-    return formatPlanModeStatusText(state, formatToolSummary);
+    return formatPlanModeStatusText(
+      state,
+      formatToolSummary,
+      state.enabled && state.draft?.status === "active" && draft.path() !== undefined,
+    );
   }
 
   function implementationOutcome() {
