@@ -12,9 +12,14 @@ const INACTIVE_GOAL_CONTRACT_CONTENT = [
 
 interface ContractMessage {
   role?: string;
+  responseId?: unknown;
   customType?: string;
   content?: unknown;
-  details?: { sentAt?: unknown; publicationId?: unknown };
+  details?: {
+    sentAt?: unknown;
+    publicationId?: unknown;
+    beforeAssistant?: { timestamp: number; responseId?: string };
+  };
   timestamp?: unknown;
 }
 
@@ -46,6 +51,23 @@ export function createInactiveGoalContextContract() {
     display: false,
     details: { version: GOAL_CONTRACT_VERSION, state: "inactive" },
     timestamp: 0,
+  };
+}
+
+export function restoredGoalContractDraft(
+  contract: ReturnType<typeof createGoalContextContract> | ReturnType<typeof createInactiveGoalContextContract>,
+  assistant: { timestamp: number; responseId?: string },
+) {
+  const { customType, content, display, details } = contract;
+  return {
+    type: "custom_message" as const,
+    customType,
+    content,
+    display,
+    details: {
+      ...details,
+      beforeAssistant: { timestamp: assistant.timestamp, responseId: assistant.responseId },
+    },
   };
 }
 
@@ -97,27 +119,40 @@ function reconcileContract(
   return [...placed, expected];
 }
 
-/**
- * Pi queues a contract sent while the agent is streaming until the current turn ends, so it can be
- * persisted after output that started later. Show it where it was sent instead: before the earliest
- * assistant message of the run of messages that are all newer than `details.sentAt`. That is where the
- * transient restoration sat on the previous request, so the request prefix survives the delivery.
- * An assistant message is always a complete turn boundary, so a contract is never placed between a tool
- * call and its result. Contracts without `sentAt` stay where Pi put them.
- */
 function placeDeferredContracts(messages: unknown[]) {
   let placed = messages;
   for (let index = 0; index < placed.length; index += 1) {
-    const sentAt = deferredSentAt(placed[index]);
-    if (sentAt === undefined) continue;
-    const boundary = turnBoundaryAfter(placed, index, sentAt);
+    const message = placed[index];
+    if (!isGoalContextContract(message)) continue;
+    const { beforeAssistant, ...details } = unwrapMessage(message).details ?? {};
+    const timestamp = beforeAssistant?.timestamp ?? details.sentAt;
+    if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) continue;
+    const boundary = beforeAssistant
+      ? restoredTurnBoundary(placed, index, beforeAssistant)
+      : turnBoundaryAfter(placed, index, timestamp);
     if (boundary === undefined) continue;
     // Carry the send time so timestamps stay ordered: Pi's context estimate ignores the usage of an
     // assistant message older than a message placed before it.
-    const contract = { ...(placed[index] as object), timestamp: sentAt };
+    const contract = { ...(message as object), ...(beforeAssistant ? { details } : {}), timestamp };
     placed = [...placed.slice(0, boundary), contract, ...placed.slice(boundary, index), ...placed.slice(index + 1)];
   }
   return placed;
+}
+
+function restoredTurnBoundary(
+  messages: readonly unknown[],
+  contractIndex: number,
+  anchor: { timestamp: number; responseId?: string },
+) {
+  for (let index = contractIndex - 1; index >= 0; index -= 1) {
+    const message = unwrapMessage(messages[index]);
+    if (isGoalContextContract(message) || message.role === "compactionSummary" || message.role === "branchSummary")
+      break;
+    if (message.role === "assistant") {
+      return message.timestamp === anchor.timestamp && message.responseId === anchor.responseId ? index : undefined;
+    }
+  }
+  return undefined;
 }
 
 function turnBoundaryAfter(messages: readonly unknown[], contractIndex: number, sentAt: number) {
@@ -128,12 +163,6 @@ function turnBoundaryAfter(messages: readonly unknown[], contractIndex: number, 
     if (message.role === "assistant") boundary = index;
   }
   return boundary;
-}
-
-function deferredSentAt(message: unknown) {
-  if (!isGoalContextContract(message)) return undefined;
-  const sentAt = unwrapMessage(message).details?.sentAt;
-  return typeof sentAt === "number" && Number.isFinite(sentAt) ? sentAt : undefined;
 }
 
 function latestGoalContractContent(messages: readonly unknown[]) {

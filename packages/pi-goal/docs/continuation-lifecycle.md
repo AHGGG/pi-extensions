@@ -245,8 +245,11 @@ Every active or inactive contract explicitly supersedes earlier contracts. Immed
 Failed Goal handoff delivery publishes no contract for that undelivered handoff.
 Stopped transitions persist one inactive revision, but terminal Goal tools defer that revision until `turn_end` so Pi first persists the real `goal_complete` or `goal_blocked` tool result.
 This ordering prevents a synthetic missing-result fallback from appearing before the inactive contract in later provider input.
-The `context` hook supplies one missing current revision after all retained messages as a correctness fallback, and reconciles deferred publication to the turn boundary described above.
-Compaction and session restore persist a missing current revision without waking an external wait.
+The `context` hook supplies a missing current revision after all retained messages as a correctness fallback and reconciles deferred publication to the original request position.
+Native compaction and session restore persist a missing current revision without waking an external wait.
+
+Compaction committed as a session-boundary draft does not emit `session_compact`. If it drops the contract, Goal appends the same fallback to the first post-compaction request. When that turn completes and the revision is still current and unsaved, Goal commits it as a hidden draft after the tool results. The saved draft identifies the responding assistant so later requests place the contract before that response, even when timestamps coincide. The compaction changes the prefix once; persisting the contract neither changes that new prefix nor requests another turn.
+
 Mutable accounting remains outside the retained provider prompt prefix.
 Prompt wording is a guardrail; current files, commands, tests, runtime behavior, and external state remain the completion evidence.
 
@@ -302,6 +305,7 @@ non-participating extensions, and later boundary handlers can override a continu
 - Workflow Mutex acquisition, rejection before mutation, restore fallbacks, release, and reacquisition: `packages/pi-goal/test/workflow-mutex.test.ts` and the Goal package lifecycle tests.
 - Stable helper-tool schemas and restrictive allowlist behavior: `packages/pi-goal/test/goal-tool-policy.test.ts` and `packages/pi-goal/test/tool-policy.test.ts`.
 - Stable leading prompt prefix, immediate and deferred handoff publication, canonical context reinjection, compaction-sensitive Goal contracts, and terminal tool-result ordering: `packages/pi-goal/test/goal-cache-contract.test.ts`.
+- Single durable restoration and an unchanged provider prefix after a Pi turn-boundary compaction draft: `packages/pi-goal/test/goal-boundary-compaction.test.ts`.
 - Native-helper parity, unsupported premature-close wording, and mixed quota/authentication errors: `packages/pi-goal/test/errors.test.ts`.
 - Retry, overflow, compaction, provider-error waiting, wake-up, restored waiting, and stopped-state classification: `packages/pi-goal/test/goal-error-lifecycle.test.ts`.
 - Unknown-error equivalence classes, settled-only waiting, unchanged native eligibility, contract preservation, cancellation, safety, supersession, compaction promotion, and reload: `packages/pi-goal/test/goal-unknown-error-waiting.test.ts`.

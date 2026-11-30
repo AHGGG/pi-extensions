@@ -6,6 +6,7 @@ import {
   isGoalContextContract,
   reconcileGoalContextContract,
   reconcileInactiveGoalContextContract,
+  restoredGoalContractDraft,
 } from "./goal-contract.js";
 import { type ActiveGoal, loadGoalStateFromSession } from "./persistence.js";
 import type { GoalRunController } from "./run-protocol.js";
@@ -52,10 +53,12 @@ export function registerGoalLifecycle(
   // never emitted (for example late extension loading).
   let sessionActive = true;
   let endedGoalRun: { goalId: string; aborted: boolean } | undefined;
+  let restoreAtTurnEnd: { content: string; signal: AbortSignal } | undefined;
   pi.on("session_start", async (_event, ctx) => {
     sessionActive = true;
     runtime.pendingLengthRecovery = undefined;
     endedGoalRun = undefined;
+    restoreAtTurnEnd = undefined;
     runtime.bindWorkflowSession(ctx.sessionManager);
     runtime.replaceMenuSession();
     runtime.clearCompletionStatusTimer();
@@ -151,6 +154,7 @@ export function registerGoalLifecycle(
     sessionActive = false;
     runtime.pendingLengthRecovery = undefined;
     endedGoalRun = undefined;
+    restoreAtTurnEnd = undefined;
     const shutdownSession = ctx.sessionManager;
     runController.unbindSession();
     runtime.closeMenuSession();
@@ -345,6 +349,7 @@ export function registerGoalLifecycle(
 
   pi.on("context", (event, ctx) => {
     if (!sessionActive) return;
+    restoreAtTurnEnd = undefined;
     const keptMessages = event.messages.filter((message) => runtime.keepBudgetWrapUpMessage(message));
     const hasGoalContractHistory =
       keptMessages.some(isGoalContextContract) || runtime.hasGoalContextContractHistory(ctx);
@@ -358,6 +363,13 @@ export function registerGoalLifecycle(
       // A current custom follow-up clears the guard at message_start. Otherwise,
       // context transformation aborts before the provider adapter receives the signal.
       abortCurrentTurn(ctx);
+    }
+    if (messages.length > keptMessages.length) {
+      const signal = ctx.signal;
+      const contract = messages.at(-1) as { content?: unknown };
+      if (signal && !signal.aborted && typeof contract.content === "string") {
+        restoreAtTurnEnd = { content: contract.content, signal };
+      }
     }
     if (messages !== keptMessages || keptMessages.length !== event.messages.length) {
       return { messages: messages as typeof event.messages };
@@ -508,7 +520,25 @@ export function registerGoalLifecycle(
 
   pi.on("turn_end", (event, ctx) => {
     if (!sessionActive) return;
+    const restoration = restoreAtTurnEnd;
+    restoreAtTurnEnd = undefined;
     runtime.recordAutomaticTurn(ctx, event.message);
+    if (!sessionActive) return;
+    if (
+      restoration &&
+      event.outcome === "completed" &&
+      event.message.role === "assistant" &&
+      !restoration.signal.aborted &&
+      restoration.signal === ctx.signal
+    ) {
+      const goal = runtime.activeGoal?.status === "active" ? runtime.activeGoal : undefined;
+      if (!goal || runtime.ownsWorkflow(goal)) {
+        const contract = runtime.goalContextContractForPrompt(ctx, goal);
+        if (contract?.content === restoration.content) {
+          return { entries: [...event.entries, restoredGoalContractDraft(contract, event.message)] };
+        }
+      }
+    }
     // Terminal Goal tools transition state synchronously, but their inactive contract
     // must wait until Pi has persisted the real tool result at this turn boundary.
     if (runtime.activeGoal?.status !== "active") {
@@ -518,6 +548,7 @@ export function registerGoalLifecycle(
 
   pi.on("agent_end", (event, ctx) => {
     if (!sessionActive) return;
+    restoreAtTurnEnd = undefined;
     runtime.pendingLengthRecovery = undefined;
     endedGoalRun = undefined;
     const run = runtime.finishAgentRun();

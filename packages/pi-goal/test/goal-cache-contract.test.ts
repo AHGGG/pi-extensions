@@ -925,6 +925,40 @@ test("mid-run compaction keeps the restored contract position after deferred per
   assert.deepEqual(nextInput.slice(0, deliveredInput.length), deliveredInput);
 });
 
+test("a cancelled turn does not persist the active contract it restored", async () => {
+  const goal = {
+    id: "cancelled-restore",
+    text: "Do not publish after cancellation",
+    status: "active" as const,
+    startedAt: 1,
+    updatedAt: 2,
+    iteration: 1,
+    tokensUsed: 0,
+    timeUsedSeconds: 0,
+    baselineTokens: 0,
+  };
+  const controller = new AbortController();
+  const retained = [userMessage("Retained compaction context")];
+  const { mock, ctx } = restoreStoredGoalForTest(
+    goal,
+    [{ type: "custom_message", ...createGoalContextContract(goal) }],
+    { signal: controller.signal },
+  );
+  const { sessionManager } = ctx as { sessionManager: object };
+  Object.assign(sessionManager, { buildSessionContext: () => ({ messages: retained }) });
+  const request = await captureRequest(mock, ctx, "After compaction", retained, false);
+  assertPromptHasGoalId(latestGoalContract(request.messages).content ?? "", goal.id);
+
+  // Cancellation can occur after the assistant reply succeeds, while tools finish.
+  controller.abort();
+  const draft = await mock.events.get("turn_end")?.[0]?.(
+    { entries: [], outcome: "completed", message: timedAssistantMessage("Completed reply", 2_000, 500) },
+    ctx,
+  );
+  assert.equal(draft, undefined);
+  assert.equal(mock.sentMessages.length, 0);
+});
+
 test("a Goal started mid-run publishes its contract once and keeps the request prefix", async () => {
   const branch: Record<string, unknown>[] = [];
   const allTools = [builtinTool("read"), builtinTool("bash")];

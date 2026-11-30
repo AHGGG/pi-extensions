@@ -589,7 +589,6 @@
 "packages/pi-goal/src/commands.ts"	e9dc1e056eebff071ee1d1e62d291385d5c04b07bfcbd82a4f7b01b530bf0cbe
 "packages/pi-goal/src/errors.ts"	34a5d7cabe26d12e8d08598c40be6bc21084a86eec806d79fb7d3f0d1e94068a
 "packages/pi-goal/src/errors.ts"	4a07eab98a3633874980810ec0df386d14d2c465b9dec87cc0ac806404e217fe
-"packages/pi-goal/src/goal-contract.ts"	2bf2af921b409877321a9052e61ee4011c47e21c1af36086b334a61a0a6b4165
 "packages/pi-goal/src/goal-contract.ts"	44f67478b161aba1c8f34ccb9a1e6f457e9126ef27e868fda9f9474f8e3533a5
 "packages/pi-goal/src/goal-contract.ts"	715b3c9df7c0f8628dec2ed2db7e226966c1cdccab1b0fbe06fa51badcc9b794
 "packages/pi-goal/src/goal-contract.ts"	7366c28d7ca8661cc6256474f234ccb17dd91a1f9cc4631bdef380dac5b0a363
