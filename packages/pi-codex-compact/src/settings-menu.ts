@@ -1,7 +1,7 @@
 import type { Api } from "@earendil-works/pi-ai";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { type MenuDefinition, runMenu } from "@narumitw/pi-tui-kit";
-import { type RemoteCompactionProtocol, resolveCompactionRouteForApi } from "./model-api.js";
+import { type RemoteCompactionProtocol, resolveCompactionPlan } from "./model-api.js";
 import {
   type CodexCompactSettings,
   type CodexCompactSettingsRuntime,
@@ -149,35 +149,32 @@ export function createCodexCompactMenu(
     screens: {
       main: ({ state: stored }) => {
         const state = { ...stored, settings: effectiveCodexCompactSettings(stored.settings, provider) };
+        const plan = resolveCompactionPlan(options.status?.api, state.settings);
         return {
           kind: "actions",
           title: "Responses Compaction",
           lines: [
             `Compaction and replay: ${state.settings.enabled ? "On" : "Off"}`,
             `Compaction mode: ${modeLabel(state.settings.compactionMode)}`,
-            ...(state.settings.compactionMode === "provider-checkpoint"
-              ? [`Protocol setting: ${protocolLabel(state.settings.protocol)}`]
-              : ["Text summaries use normal Responses inference; the provider checkpoint protocol setting is unused."]),
+            ...(plan.kind === "text-summary"
+              ? ["The provider checkpoint protocol setting is unused for plaintext summaries."]
+              : [`Protocol setting: ${protocolLabel(state.settings.protocol)}`]),
             `Active model: ${safeText(options.status?.model ?? "none")}`,
             `Current provider: ${safeText(provider ?? "none")}`,
             `Provider preferences: ${provider && Object.keys(state.settings.providerOverrides[provider] ?? {}).length ? "Custom" : "Global defaults"}`,
-            `Preferred route: ${safeText(compactRoute(state, options.status))}`,
-            ...(state.settings.enabled &&
-            state.settings.compactionMode === "provider-checkpoint" &&
-            options.status?.api === "openai-responses"
+            `Preferred route: ${safeText(compactRoute(plan, state.settings.compactionMode))}`,
+            ...(plan.kind === "remote" && options.status?.api === "openai-responses"
               ? [
                   "For official OpenAI ChatGPT OAuth subscription-sharing, Remote V2 is unsupported. The effective route is Context Management (experimental), regardless of the preferred protocol.",
                 ]
               : []),
-            ...(state.settings.compactionMode === "provider-checkpoint"
-              ? lastProtocolLines(options.lastProtocol?.())
-              : []),
+            ...(plan.kind === "remote" ? lastProtocolLines(options.lastProtocol?.()) : []),
             ...(state.settings.enabled && options.hasCheckpoint?.() && options.canReplayCheckpoint?.() === false
               ? [
                   "Direct opaque replay is unavailable. Compatible provider changes require issuer summary recovery; incompatible routes cancel.",
                 ]
               : []),
-            ...(state.settings.compactionMode === "provider-checkpoint" && options.isPaused?.()
+            ...(plan.kind === "remote" && options.isPaused?.()
               ? [
                   "Last observed remote operation paused after OAuth rejection; /reload retries it.",
                   options.hasCheckpoint?.()
@@ -218,6 +215,7 @@ export function createCodexCompactMenu(
         const override = provider ? state.settings.providerOverrides[provider] : undefined;
         const hasOverride = override && Object.keys(override).length > 0;
         const effective = effectiveCodexCompactSettings(state.settings, provider);
+        const plan = resolveCompactionPlan(options.status?.api, effective);
         return {
           kind: "settings",
           title: "Responses Compaction Settings",
@@ -229,9 +227,7 @@ export function createCodexCompactMenu(
               ? [
                   `Provider override active: ${modeLabel(effective.compactionMode)}${override.compactionMode ? "" : " (from global default)"}`,
                   `Effective protocol preference: ${protocolLabel(effective.protocol)} (${override.protocol ? "provider override" : "from global default"})`,
-                  ...(effective.compactionMode === "text-summary"
-                    ? ["Protocol preference is unused in Text summary mode."]
-                    : []),
+                  ...(plan.kind === "text-summary" ? ["Protocol preference is unused for plaintext summaries."] : []),
                 ]
               : ["Provider preferences: Global defaults"]),
           ],
@@ -248,7 +244,7 @@ export function createCodexCompactMenu(
               id: "compactionMode",
               label: "Global default mode",
               description:
-                "Provider checkpoint preserves the existing behavior. Text summary (experimental) directly requests a readable summary; existing checkpoint replay stays enabled." +
+                "Provider checkpoint uses a supported checkpoint route, or a readable summary if none exists. Text summary (experimental) always requests plaintext. Compatible checkpoint replay stays enabled." +
                 " Global default for providers without a mode override.",
               currentValue: modeLabel(state.settings.compactionMode),
               values: ["Provider checkpoint", "Text summary"],
@@ -267,7 +263,7 @@ export function createCodexCompactMenu(
               id: "protocol",
               label: "Global default protocol",
               description:
-                "Used only in Provider checkpoint mode. Auto can try Context Management after a third-party Compact endpoint rejects the request; this can consume quota. Official OpenAI ChatGPT OAuth uses Context Management for every preference." +
+                "Used only when a provider checkpoint route is selected. Auto can try Context Management after a third-party Compact endpoint rejects the request; this can consume quota. Official OpenAI ChatGPT OAuth uses Context Management for every preference." +
                 " Global default for providers without a protocol override.",
               currentValue: protocolLabel(state.settings.protocol),
               values: ["Auto", "Remote V2", "Responses Compact", "Context Management (experimental)"],
@@ -531,10 +527,13 @@ export function compactMenuStatus(ctx: ExtensionCommandContext): CompactMenuStat
   };
 }
 
-function compactRoute(state: Readonly<CodexCompactSettingsState>, status: CompactMenuStatus | undefined): string {
-  const route = resolveCompactionRouteForApi(status?.api, state.settings);
+function compactRoute(
+  route: ReturnType<typeof resolveCompactionPlan>,
+  mode: CodexCompactSettings["compactionMode"],
+): string {
   if (route.kind === "native") return `Pi native (${route.reason})`;
-  if (state.settings.compactionMode === "text-summary") return "Text summary through normal Responses inference";
+  if (route.kind === "text-summary")
+    return mode === "provider-checkpoint" ? "Text summary (no compatible checkpoint route)" : "Text summary";
   return route.protocol === "context-management"
     ? "Responses Context Management (experimental)"
     : route.protocol === "remote-v2"

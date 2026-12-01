@@ -13,9 +13,22 @@ export type ResponsesCompactionProfile = "codex-responses-v1" | "openai-response
 export type RemoteCompactionProtocol = "remote-v2" | "responses-compact" | "context-management";
 export type RemoteCompactionProtocolSetting = "auto" | RemoteCompactionProtocol;
 
-export type CompactionRoute =
-  | { kind: "remote"; protocol: RemoteCompactionProtocol; api: Api; profile: ResponsesCompactionProfile }
-  | { kind: "native"; reason: string };
+export interface ResponsesCompactionRoute {
+  kind: "remote";
+  protocol: RemoteCompactionProtocol;
+  api: Api;
+  profile: ResponsesCompactionProfile;
+}
+
+export type CompactionRoute = ResponsesCompactionRoute | { kind: "native"; reason: string };
+
+export interface TextSummaryPlan {
+  kind: "text-summary";
+  api: Api;
+  checkpointRoute?: ResponsesCompactionRoute;
+}
+
+export type ActiveCompactionPlan = ResponsesCompactionRoute | TextSummaryPlan;
 
 export type CompactionRouteOptions = Pick<CodexCompactSettings, "enabled" | "protocol"> & {
   apiProfiles?: Readonly<Record<string, "codex-responses-v1">>;
@@ -59,6 +72,18 @@ export function resolveCompactionRoute(
   options: CompactionRouteOptions,
 ): CompactionRoute {
   return resolveCompactionRouteForApi(model?.api, options);
+}
+
+export function resolveCompactionPlan(
+  api: Api | undefined,
+  settings: CompactionRouteOptions & Pick<CodexCompactSettings, "compactionMode">,
+): ActiveCompactionPlan | Extract<CompactionRoute, { kind: "native" }> {
+  if (!settings.enabled) return { kind: "native", reason: "compaction is disabled" };
+  if (!api) return { kind: "native", reason: "no active model" };
+  if (api === "pi-virtual") return { kind: "native", reason: "virtual model has no fixed provider route" };
+  const route = resolveCompactionRouteForApi(api, settings);
+  if (route.kind === "remote" && settings.compactionMode === "provider-checkpoint") return route;
+  return { kind: "text-summary", api, checkpointRoute: route.kind === "remote" ? route : undefined };
 }
 
 export function isOfficialOpenAIBaseUrl(baseUrl: string): boolean {

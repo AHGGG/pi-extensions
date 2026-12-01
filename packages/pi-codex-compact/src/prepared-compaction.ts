@@ -16,6 +16,7 @@ import {
   createCheckpointDetails,
   fallbackSummary,
   fingerprintMessage,
+  hasActiveCheckpointClaim,
   latestCheckpoint,
   parseCheckpointDetails,
 } from "./checkpoint.js";
@@ -25,9 +26,9 @@ import {
   projectSessionCheckpointContext,
 } from "./checkpoint-projection.js";
 import {
+  bindCompactionPlan,
   type CompactionBinding,
   compactionBindingChanges,
-  resolveCompactionBinding,
   sameCompactionBinding,
 } from "./compaction-binding.js";
 import {
@@ -44,7 +45,7 @@ import {
   capturePrefixCompactionBranch,
 } from "./compaction-ownership.js";
 import type { CompactionTimings } from "./compaction-timing.js";
-import { type RemoteCompactionProtocol, resolveCompactionRoute } from "./model-api.js";
+import { type RemoteCompactionProtocol, resolveCompactionPlan } from "./model-api.js";
 import type { CheckpointPreparation, PreparedCheckpoint } from "./prepared-compaction-protocol.js";
 import { type RejectedRoutes, rejectionRouteKey } from "./rejection-state.js";
 import type { RequestDiagnostics } from "./request-diagnostics.js";
@@ -76,16 +77,14 @@ export function captureCheckpointPreparation(
   autoProtocols?: AutoCompactionProtocols,
   retryBinding?: CompactionBinding,
 ): CheckpointPreparation | undefined {
-  const settings = effectiveCodexCompactSettings(runtime.get().settings, ctx.model?.provider);
-  const textSummary = settings.compactionMode === "text-summary";
   const model = ctx.model;
-  const route = resolveCompactionRoute(model, settings);
+  const settings = effectiveCodexCompactSettings(runtime.get().settings, model?.provider);
+  const plan = resolveCompactionPlan(model?.api, settings);
   if (
-    !settings.enabled ||
     !model ||
-    route.kind !== "remote" ||
+    plan.kind === "native" ||
     ownerSignal.aborted ||
-    (settings.compactionMode !== "text-summary" && rejected.hasObserved(rejectionRouteKey(model, route)))
+    (plan.kind === "remote" && rejected.hasObserved(rejectionRouteKey(model, plan)))
   )
     return undefined;
   const usage = ctx.getContextUsage();
@@ -98,7 +97,16 @@ export function captureCheckpointPreparation(
   // A provider transfer produces plaintext, not an adoptable opaque preparation.
   // Let the ordinary context/foreground path perform that explicitly instead.
   const checkpoint = latestCheckpoint(snapshot);
-  if (checkpoint && checkpoint.details.provider !== model.provider) return undefined;
+  const checkpointRoute = plan.kind === "remote" ? plan : plan.checkpointRoute;
+  if (
+    checkpoint
+      ? checkpoint.details.provider !== model.provider ||
+        checkpoint.details.api !== checkpointRoute?.api ||
+        checkpoint.details.profile !== checkpointRoute?.profile
+      : hasActiveCheckpointClaim(snapshot)
+  )
+    return undefined;
+  const textSummary = plan.kind === "text-summary";
   // Pi recreates label entries with new IDs when forking. Persist a stable
   // non-label cutoff; guard the full ancestry, including trailing labels.
   const snapshotLeafId = [...snapshot].reverse().find((entry) => entry.type !== "label")?.id;
@@ -120,9 +128,9 @@ export function captureCheckpointPreparation(
   )
     return undefined;
   let firstKeptEntryId = first.sourceEntry.id;
-  if (settings.compactionMode === "text-summary") {
+  if (textSummary) {
     try {
-      const current = projectedCurrentMessages({ branchEntries: snapshot } as SessionBeforeCompactEvent, route);
+      const current = projectedCurrentMessages(snapshot, checkpointRoute);
       const cut = textSummaryCut(snapshot, current.messages);
       if (!cut) return undefined;
       firstKeptEntryId = cut.firstKeptEntryId;
@@ -189,7 +197,7 @@ export function captureCheckpointPreparation(
           fileOps: { read: new Set(), written: new Set(), edited: new Set() },
           settings: {
             enabled: true,
-            reserveTokens: settings.compactionMode === "text-summary" ? 16_000 : 0,
+            reserveTokens: textSummary ? 16_000 : 0,
             keepRecentTokens: 0,
           },
         },
@@ -385,19 +393,15 @@ async function adoptPreparedCheckpoint(
     }
     if (signal.aborted) return { kind: "cancel" };
     if (!valid()) return { kind: "stale" };
-    if (!ctx.model) return stale("active model is unavailable");
-    let binding: Awaited<ReturnType<typeof resolveCompactionBinding>>;
+    const model = ctx.model;
+    if (!model) return stale("active model is unavailable");
+    const settings = effectiveCodexCompactSettings(runtime.get().settings, model.provider);
+    const plan = resolveCompactionPlan(model.api, settings);
+    if (plan.kind === "native" || prepared.textSummary !== (plan.kind === "text-summary"))
+      return stale("compaction route changed");
+    let binding: Awaited<ReturnType<typeof bindCompactionPlan>>;
     try {
-      binding = await abortable(
-        resolveCompactionBinding(
-          ctx,
-          ctx.model,
-          effectiveCodexCompactSettings(runtime.get().settings, ctx.model?.provider),
-          valid,
-          options.timings,
-        ),
-        signal,
-      );
+      binding = await abortable(bindCompactionPlan(ctx, model, settings, plan, valid, options.timings), signal);
     } catch {
       return signal.aborted
         ? { kind: "cancel" }
@@ -456,12 +460,12 @@ async function adoptPreparedCheckpoint(
       const overheadTokens = prepared.promptAndToolsTokens(ctx);
       const estimatedTokens = replacementTokens + suffixTokens + overheadTokens;
       const reserveTokens = textDetails
-        ? textSummaryReserve(ctx.model.contextWindow, event.preparation.settings.reserveTokens)
+        ? textSummaryReserve(model.contextWindow, event.preparation.settings.reserveTokens)
         : event.preparation.settings.reserveTokens;
-      if (estimatedTokens >= ctx.model.contextWindow - reserveTokens) {
+      if (estimatedTokens >= model.contextWindow - reserveTokens) {
         const number = (value: number) => (Number.isFinite(value) ? String(value) : "unknown");
         return stale(
-          `token budget exceeded (estimated=${number(estimatedTokens)}, replacement=${number(replacementTokens)}, suffix=${number(suffixTokens)}, prompt/tools=${number(overheadTokens)}, context=${number(ctx.model.contextWindow)}, reserve=${number(reserveTokens)})`,
+          `token budget exceeded (estimated=${number(estimatedTokens)}, replacement=${number(replacementTokens)}, suffix=${number(suffixTokens)}, prompt/tools=${number(overheadTokens)}, context=${number(model.contextWindow)}, reserve=${number(reserveTokens)})`,
           true,
         );
       }

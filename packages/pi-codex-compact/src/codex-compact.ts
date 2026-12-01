@@ -20,7 +20,7 @@ import { summarizeCheckpoint } from "./checkpoint-recovery.js";
 import { rewriteCheckpointForWork } from "./checkpoint-replay.js";
 import { activeTools, compactRemotely, promptAndToolsTokens } from "./compaction-operation.js";
 import { captureCompactionBranch, captureExactCompactionBranch } from "./compaction-ownership.js";
-import { type RemoteCompactionProtocol, resolveCompactionRoute } from "./model-api.js";
+import { type RemoteCompactionProtocol, resolveCompactionPlan, resolveCompactionRoute } from "./model-api.js";
 import { captureCheckpointPreparation } from "./prepared-compaction.js";
 import {
   COMPACTION_ENGINE_AVAILABLE,
@@ -132,15 +132,13 @@ export function createCodexCompactExtension(
       version: 1,
       available(ctx) {
         const owner = ownerFor(ctx);
-        const route = resolveCompactionRoute(ctx.model, settingsFor(ctx.model?.provider));
+        const model = ctx.model;
+        if (owner.controller.signal.aborted || owner.operation || !model) return false;
+        const plan = resolveCompactionPlan(model.api, settingsFor(model.provider));
+        if (plan.kind === "remote") return !owner.rejected.hasObserved(rejectionRouteKey(model, plan));
         return (
-          !owner.controller.signal.aborted &&
-          !owner.operation &&
-          settingsFor(ctx.model?.provider).enabled &&
-          !!ctx.model &&
-          route.kind === "remote" &&
-          (settingsFor(ctx.model?.provider).compactionMode === "text-summary" ||
-            !owner.rejected.hasObserved(rejectionRouteKey(ctx.model, route)))
+          plan.kind === "text-summary" &&
+          (!!plan.checkpointRoute || !hasActiveCheckpointClaim(ctx.sessionManager.getBranch()))
         );
       },
       capture(ctx) {
@@ -304,9 +302,9 @@ export function createCodexCompactExtension(
       owner.operation = operation;
       const settings = settingsFor(ctx.model?.provider);
       const model = ctx.model;
-      const route = resolveCompactionRoute(model, settings);
+      const route = resolveCompactionPlan(model?.api, settings);
       const key = model && route.kind === "remote" ? rejectionRouteKey(model, route) : undefined;
-      const textSummary = settings.compactionMode === "text-summary";
+      const textSummary = route.kind === "text-summary";
       owner.textSummaryOperation = textSummary ? operation : undefined;
       const branchIsCurrent = captureCompactionBranch(event.branchEntries, textSummary);
       const modelKey = JSON.stringify(model);
@@ -325,8 +323,9 @@ export function createCodexCompactExtension(
         )
           return false;
         const currentSettings = settingsFor(ctx.model?.provider);
-        const currentRoute = resolveCompactionRoute(ctx.model, currentSettings);
+        const currentRoute = resolveCompactionPlan(ctx.model?.api, currentSettings);
         return (
+          JSON.stringify(ctx.model) === modelKey &&
           compactionSettingsKey(currentSettings) === compactionSettingsKey(settings) &&
           (key === undefined ||
             (!!ctx.model && currentRoute.kind === "remote" && rejectionRouteKey(ctx.model, currentRoute) === key))
@@ -432,7 +431,6 @@ export function createCodexCompactExtension(
             owner.controller.signal.aborted ||
             event.signal.aborted ||
             owner.sessionId !== ctx.sessionManager.getSessionId() ||
-            JSON.stringify(ctx.model) !== modelKey ||
             (!textSummary &&
               (ctx.getSystemPrompt?.() !== systemPrompt ||
                 JSON.stringify([pi.getActiveTools(), activeTools(pi)]) !== toolsKey ||

@@ -29,7 +29,7 @@ Auto starts from the configured adapter route. Only a third-party `openai-respon
 
 A session-owned bounded cache records only successful Context Management results after replacement-history validation. Its key is the original authenticated compaction binding, including provider identity/functions and maintenance settings; its value includes the successful endpoint digest. Prepared work retains that original binding for adoption, so protocol negotiation does not weaken auth refresh or provider-change checks. The checkpoint itself records the successful protocol for replay and continuation. Later Auto operations reuse Context Management only for the matching binding and endpoint, and a failed Context Management operation forgets the observation. A changed backend cancels before dispatch rather than transferring maintenance history. Session replacement and reload allocate a fresh cache.
 
-Each actual protocol uses its existing validation, stream cleanup, diagnostics, and timeout/provider retry policy. Only an HTTP rejection permits the second protocol; a successful inference returning no checkpoint cannot be retried through another compaction protocol. Background results remain opaque checkpoints only. Foreground failures use the existing native/recovery path below; no ordinary text response is treated as an opaque checkpoint. The negotiation notice uses fixed labels and HTTP status, never provider prose or payloads.
+Each actual protocol uses its existing validation, stream cleanup, diagnostics, and timeout/provider retry policy. Only an HTTP rejection permits the second protocol; a successful inference returning no checkpoint cannot be retried through another compaction protocol. Results from this negotiation remain opaque checkpoints only, including in the background. Foreground failures use the existing native/recovery path below; no ordinary text response is treated as an opaque checkpoint. The negotiation notice uses fixed labels and HTTP status, never provider prose or payloads.
 
 ## Recovery completion validation
 
@@ -66,6 +66,14 @@ Ownership checks also require the effective system prompt and ordered active too
 The optional [versioned engine protocol](prepared-compaction-protocol.md) separates scheduling from provider-specific correctness. This package captures a request-bound prefix, performs the requested preparation, validates authentication and retained suffixes, and builds a preview-validated draft. It owns no background threshold, job controller, timer, pause, menu, or automatic application policy.
 
 The companion owns cancellation and when work runs. The engine's single `session_before_compact` hook asks the attached source for a ready result or an explicit fallback/cancellation disposition. Failed-attempt retry accounting remains private to the engine. No second handler or inference engine is installed. Without a source, foreground compaction takes the unchanged direct path.
+
+## Plaintext preparation
+
+`resolveCompactionPlan()` selects the result format before any authentication or inference, using the active API and effective settings. Provider checkpoint mode keeps its Responses route when one exists; other directly bound APIs and explicit Text summary use plaintext. A paused or failed checkpoint request does not select a new prepared route. The existing opaque failure policy below is unchanged.
+
+With ordinary history, the engine calls Pi's public `generateSummaryWithUsage()` with the captured prefix and streams through the active model registry. Pi serializes conversation text without images, historical system messages, or callable tool definitions, and truncates long tool results. The engine supplies optional scratchpad guidance and manual focus, caps the request, and validates successful completion and the result size. Responses terminal content must match the adapter's text. Chat Completions requires an explicit `stop` or `end` finish reason, even when Pi's adapter can infer a stop at EOF. Other adapters must provide Pi's successful completion event and honor the bounded fetch and cancellation options. Unbound virtual models remain Pi-native.
+
+An active opaque checkpoint cannot be serialized as an ordinary transcript. Text summary conversion uses the existing structured Responses recovery stream only after verifying the issuing provider, API/profile, checkpoint projection, and retained cut point. Invalid or incompatible history cancels without dispatch. Both plaintext paths preserve file metadata, usage, and the retained tail. Prepared drafts use the same route and model/authentication guards at adoption, with no additional inference at that boundary.
 
 ## Recovery and native fallback
 

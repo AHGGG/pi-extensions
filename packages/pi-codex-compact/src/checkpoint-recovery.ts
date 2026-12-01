@@ -257,10 +257,18 @@ export async function recoverCheckpoint(
     customInstructions: event.customInstructions,
     textSummary,
   });
-  const modifiedFiles = [
-    ...new Set([...event.preparation.fileOps.written, ...event.preparation.fileOps.edited]),
-  ].sort();
-  const readFiles = [...event.preparation.fileOps.read].filter((path) => !modifiedFiles.includes(path)).sort();
+  return summaryCompactionResult(result, event.preparation, textSummary, filePathRoot);
+}
+
+export function summaryCompactionResult(
+  result: Awaited<ReturnType<typeof summarizeCheckpoint>>,
+  preparation: SessionBeforeCompactEvent["preparation"],
+  textSummary: boolean,
+  filePathRoot?: string,
+) {
+  const modifiedFiles = [...new Set([...preparation.fileOps.written, ...preparation.fileOps.edited])].sort();
+  const modifiedSet = new Set(modifiedFiles);
+  const readFiles = [...preparation.fileOps.read].filter((path) => !modifiedSet.has(path)).sort();
   const summary =
     result.summary +
     (textSummary
@@ -271,8 +279,8 @@ export async function recoverCheckpoint(
     throw new Error("Checkpoint recovery summary and file metadata exceeded the size limit");
   return {
     summary,
-    firstKeptEntryId: event.preparation.firstKeptEntryId,
-    tokensBefore: event.preparation.tokensBefore,
+    firstKeptEntryId: preparation.firstKeptEntryId,
+    tokensBefore: preparation.tokensBefore,
     usage: result.usage,
     details: { readFiles, modifiedFiles },
   };

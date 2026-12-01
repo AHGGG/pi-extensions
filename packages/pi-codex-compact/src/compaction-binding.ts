@@ -3,7 +3,7 @@ import type { Api, Model, Provider } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CompactionTimings } from "./compaction-timing.js";
 import {
-  type CompactionRoute,
+  type ActiveCompactionPlan,
   isChatGPTCompactionCandidate,
   isVerifiedChatGPTOAuth,
   resolveAuthenticatedCompactionRoute,
@@ -38,8 +38,20 @@ export async function resolveCompactionBinding(
   isCurrent: () => boolean,
   timings?: CompactionTimings,
 ) {
-  let route = resolveCompactionRoute(model, settings);
+  const route = resolveCompactionRoute(model, settings);
   if (route.kind !== "remote") throw new Error("The active Responses route is unavailable");
+  return bindCompactionPlan(ctx, model, settings, route, isCurrent, timings);
+}
+
+export async function bindCompactionPlan<T extends ActiveCompactionPlan>(
+  ctx: ExtensionContext,
+  model: Model<Api>,
+  settings: CodexCompactSettings,
+  plan: T,
+  isCurrent: () => boolean,
+  timings?: CompactionTimings,
+) {
+  let route = plan;
   const pendingAuth = () => ctx.modelRegistry.getApiKeyAndHeaders(model);
   const auth = await (timings ? timings.wait("authWait", pendingAuth) : pendingAuth());
   if (!isCurrent()) throw new DOMException("Compaction ownership changed", "AbortError");
@@ -50,10 +62,15 @@ export async function resolveCompactionBinding(
     providerAuth = await (timings ? timings.wait("authWait", pendingProviderAuth) : pendingProviderAuth());
     if (!isCurrent()) throw new DOMException("Compaction ownership changed", "AbortError");
     const authenticatedRoute = resolveAuthenticatedCompactionRoute(model, settings, auth, providerAuth);
-    if (authenticatedRoute.kind === "remote") route = authenticatedRoute;
+    if (authenticatedRoute.kind === "remote") {
+      route =
+        plan.kind === "remote"
+          ? { ...plan, protocol: authenticatedRoute.protocol }
+          : { ...plan, checkpointRoute: authenticatedRoute };
+    }
   }
   const provider = ctx.modelRegistry.getProvider(model.provider);
-  if (!provider) throw new Error("The active Responses provider is unavailable");
+  if (!provider) throw new Error("The active compaction provider is unavailable");
   const exact = JSON.stringify([
     model,
     route,
@@ -87,7 +104,7 @@ export async function resolveCompactionBinding(
     binding,
     (JSON.parse(serialized) as unknown[]).map((value) => digest(JSON.stringify(value))),
   );
-  return { auth, route: route as Extract<CompactionRoute, { kind: "remote" }>, provider, binding };
+  return { auth, route, provider, binding };
 }
 
 interface BindingComparisonOptions {

@@ -1,15 +1,15 @@
-# pi-codex-compact — Use Codex Remote Compaction in Pi
+# 🗜️ pi-codex-compact — Prepare checkpoints and summaries in Pi
 
 [![npm](https://img.shields.io/npm/v/@narumitw/pi-codex-compact)](https://www.npmjs.com/package/@narumitw/pi-codex-compact) [![Pi extension](https://img.shields.io/badge/Pi-extension-blue)](https://pi.dev) [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
 Replace older conversation context with a provider checkpoint or a text summary, including optional background preparation.
 Provider checkpoints replay through compatible Responses backends; text summaries become ordinary conversation context. Pi still controls foreground compaction, while an optional companion can prepare and apply results at safe boundaries.
 
-## Features
+## ✨ Features
 
 - Supports built-in Codex, OpenAI, and Azure OpenAI Responses APIs, plus explicitly configured custom APIs.
 - Offers Provider checkpoint mode with Remote Compaction V2, unary `responses/compact`, and experimental streaming Context Management.
-- Offers experimental Text summary mode through normal Responses inference, without a failed checkpoint request first.
+- Prepares plaintext on models without a checkpoint route, including DeepSeek Chat Completions. Experimental Text summary mode explicitly selects plaintext on any supported route.
 - Adapts verified official OpenAI ChatGPT OAuth requests to Context Management before dispatch, including Auto and V2 preferences.
 - Automatically tries Context Management when a third-party Responses Compact endpoint rejects Auto, and remembers validated success for the session.
 - Handles manual, threshold, and overflow compaction through Pi's normal lifecycle.
@@ -20,7 +20,7 @@ Provider checkpoints replay through compatible Responses backends; text summarie
 
 **Context Management is experimental.** This fork selects it for verified official OpenAI ChatGPT OAuth requests and can try it automatically after a third-party Compact endpoint rejects Auto. Other routes require explicit selection. It consumes the active route's quota or API usage; support depends on the backend, model, and account.
 
-## Install
+## 📦 Install
 
 To use this fork, replace the upstream compact entry in Pi's `settings.json` packages array with:
 
@@ -61,7 +61,7 @@ Do not load a global npm installation and the local workspace at the same time.
 
 Pi extensions run with your user permissions. Review third-party extension source before installing it.
 
-## Quick start
+## 🚀 Quick start
 
 1. Sign in through Pi's built-in OpenAI, OpenAI Codex, or Azure OpenAI provider.
 2. Select a model using `openai-codex-responses`, `openai-responses`, or `azure-openai-responses`.
@@ -70,7 +70,9 @@ Pi extensions run with your user permissions. Review third-party extension sourc
 After successful remote compaction, compatible requests replay the checkpoint automatically.
 Signing in does not guarantee compaction permission; see [ChatGPT OAuth rejection](#chatgpt-oauth-rejection) if the backend refuses the operation.
 
-## Commands
+For DeepSeek Chat Completions, select the model and run `/compact`. The default mode uses a text summary without a provider override.
+
+## 💬 Commands
 
 Run `/codex-compact` without arguments to inspect the effective route, change settings, or select **Compact now** in TUI mode.
 Closing the menu with Escape or Ctrl+C does not compact the session; settings changes already saved remain applied.
@@ -78,7 +80,9 @@ The no-argument command reports the manual settings path in RPC and is rejected 
 Arguments are rejected. The former `/codex-compact resume` migration route has been removed; this engine does not own scheduling controls.
 Pi's built-in `/compact` uses the same compaction routing.
 
-## Settings
+<a id="settings"></a>
+
+## ⚙️ Settings
 
 Use `/codex-compact` → **Settings**, or edit the global JSON file at `<getAgentDir()>/pi-codex-compact.json` (normally `~/.pi/agent/pi-codex-compact.json`).
 There are no project or extension-specific environment-variable overrides. Missing fields use defaults.
@@ -105,11 +109,11 @@ Provider checkpoint is the default mode. To make text summaries the global defau
 }
 ```
 
-Keep **Compaction and replay** On when switching modes; this preserves access to existing opaque history. The `protocol` setting applies only to Provider checkpoint mode. Text summary is experimental and requires a supported Responses adapter, not a provider compaction endpoint.
+Keep **Compaction and replay** On when switching modes; this preserves access to existing opaque history. The `protocol` setting applies only when creating a provider checkpoint. On providers without a compatible checkpoint route, such as DeepSeek Chat Completions, the default mode selects plaintext before dispatch. No override or failed checkpoint request is needed.
 
 Background Text summary retains a minimal complete recent raw message group as Pi's compaction anchor, including any matching tool calls and results. The generated summary excludes that retained group. Application keeps it and all messages added after capture; no newer messages are silently dropped. If no safe nonempty prefix exists, preparation does not start.
 
-In Provider checkpoint mode, with `auto`, verified official OpenAI ChatGPT OAuth uses Context Management; API-key OpenAI and Azure start with unary `responses/compact`, and legacy Codex uses Remote V2. Third-party `openai-responses` endpoints can automatically try Context Management after a Compact rejection; see [automatic proxy compatibility](#automatic-proxy-compatibility). The OAuth adaptation also applies to explicit V2 and Compact preferences. Remote V2 is unsupported on the current official `openai` ChatGPT OAuth subscription-sharing route: its `compaction_trigger` input is rejected. This is not a universal restriction on V2, API-key routes, or the separate Codex backend. Other APIs remain Pi-native unless explicitly configured. The menu reports the last resolved protocol after a compaction attempt without refreshing OAuth merely to display it.
+In Provider checkpoint mode, with `auto`, verified official OpenAI ChatGPT OAuth uses Context Management; API-key OpenAI and Azure start with unary `responses/compact`, and legacy Codex uses Remote V2. Third-party `openai-responses` endpoints can automatically try Context Management after a Compact rejection; see [automatic proxy compatibility](#automatic-proxy-compatibility). The OAuth adaptation also applies to explicit V2 and Compact preferences. Remote V2 is unsupported on the current official `openai` ChatGPT OAuth subscription-sharing route: its `compaction_trigger` input is rejected. This is not a universal restriction on V2, API-key routes, or the separate Codex backend. The menu reports the last resolved protocol after a compaction attempt without refreshing OAuth merely to display it.
 
 New checkpoint summaries show preparation duration. Background checkpoints show preparation and apply-check durations separately, excluding the idle wait before adoption. Apply checks include draft preview validation, not Pi's persistence or UI work; these numbers are not the total user-visible pause. Existing checkpoint summaries are unchanged.
 
@@ -123,9 +127,9 @@ See the [settings reference](./docs/settings.md) for all fields, defaults, accep
 
 ## Requirements and compatibility
 
-You need compatible Pi peer APIs and working provider credentials. Provider checkpoint mode requires the selected compaction protocol and opaque checkpoint replay; Text summary mode requires normal Responses inference. Converting existing opaque history still requires its compatible issuing route.
-The model must use a built-in Responses API or a custom API explicitly mapped through `apiProfiles`.
-The provider adapter must honor Pi's public `onPayload` and injected `fetch` options; Context Management, Text summary, and summary recovery also need ordered `onProviderStreamEvent` callbacks.
+You need compatible Pi peer APIs and working provider credentials. Opaque checkpoints require one of the Responses APIs below or a custom API mapped through `apiProfiles`, plus backend support for compaction and replay. Plaintext preparation uses the active model and requires an adapter that supports bounded streaming through Pi's model registry. Virtual models without a fixed provider route stay on Pi's native path.
+
+Converting saved opaque history still requires its compatible issuing route. Opaque generation and conversion require Pi's public `onPayload` and injected `fetch` options; streaming Responses summaries and Context Management also require ordered `onProviderStreamEvent` callbacks.
 
 | Model API | `auto` route | Other selectable route |
 | --- | --- | --- |
@@ -155,9 +159,9 @@ The engine exposes a documented, versioned [prepared-compaction protocol](./docs
 
 New text summaries group file paths by directory, retain every filename (including temporary files), and list modified files only once. Absolute/relative aliases are shortened only when the active cwd matches the original, unforked session root; ambiguous roots keep their original spelling. Complete raw path arrays remain in session metadata for later compactions. Existing summaries and Pi native fallback are unchanged.
 
-Text summary uses a separate normal Responses request with a continuation-summary instruction and optional scratchpad context. It does not call a compaction endpoint or send `context_management`. Tool definitions remain available to the request, but tool execution is disabled. A completed, nonempty, bounded summary is required; failure or cancellation leaves current history unchanged rather than trying another compaction mode.
+For ordinary history, plaintext preparation uses Pi's summary generator with the active model, optional scratchpad context, and any manual summary focus. Pi serializes text, omitting images and historical system messages and truncating long tool results. It sends no callable tools and does not call a compaction endpoint. To convert a compatible opaque checkpoint, the extension uses its existing Responses recovery stream with tool execution disabled. If the checkpoint cannot be converted safely, or a summary fails or is cancelled, the extension preserves history without trying another mode.
 
-With a compatible background companion, preparation captures the current history while the agent keeps working. **Apply when ready** can remain On: the companion applies the validated result at its next safe boundary. Only captured history is replaced; newer messages and tool results remain. Branch, model/provider, settings, ownership, or captured-history changes invalidate stale work. Later system-prompt, tool-definition, and thinking-level changes do not discard a Text summary: its request uses the captured inputs, and application rechecks the current prompt/tool overhead and retained tail against the context budget. Provider checkpoints retain their stricter compatibility checks. The engine does not change the companion's saved threshold or auto-apply preference.
+With a compatible background companion, preparation captures the current history while the agent keeps working. **Apply when ready** can remain On: the companion applies the validated result at its next safe boundary. Only captured history is replaced; newer messages and tool results remain. Branch, model/provider, settings, ownership, or captured-history changes invalidate stale work. Later system-prompt, tool-definition, and thinking-level changes do not discard plaintext preparation: the request keeps its captured thinking setting (and prompt and tools for opaque conversion), while application rechecks the current prompt/tool overhead and retained tail against the context budget. Provider checkpoints retain their stricter compatibility checks. The engine does not change the companion's saved threshold or auto-apply preference.
 
 The text is stored as a Pi compaction entry, not as a message the user typed. Pi presents it as summary context before retained messages. Existing provider checkpoints still need compatible replay for the first conversion, so leave **Compaction and replay** enabled. Summary generation is lossy and consumes quota; validation cannot prove every fact was preserved.
 
@@ -221,26 +225,26 @@ If checkpoint projection cannot be verified, another recovery attempt cannot rep
 
 Keep the extension enabled while the active session needs its checkpoint; recovery does not override `enabled: false`. Hosted checkpoint-to-text recovery remains unverified. Adapter tests establish safe request/publication behavior, not hosted recall.
 
-## How it works
+## 🧭 How it works
 
 Pi chooses when to compact and which recent messages to keep. The extension produces the selected result, saves it in the session, and uses it alongside retained messages. An optional companion may prepare either result in advance and apply it at a safe boundary through the [versioned engine protocol](./docs/prepared-compaction-protocol.md).
 
 ```mermaid
 flowchart LR
-    A[Pi or companion requests compaction] --> B{Selected mode}
-    B --> C[Provider checkpoint]
-    B --> D[Text summary]
+    A[Pi or companion requests compaction] --> B{Mode and active API}
+    B -->|Provider checkpoint with compatible API| C[Provider checkpoint]
+    B -->|Text summary or no checkpoint route| D[Plaintext summary]
     C --> E[Validate result and history]
     D --> E
     E --> F[Apply at a safe boundary and retain newer messages]
     E --> G[On failure preserve history or follow checkpoint recovery policy]
 ```
 
-In Provider checkpoint mode, a request failure uses native fallback before the first checkpoint or checkpoint-aware recovery afterward, with lossy native fallback if the recovery request fails. Text summary failures preserve history. See the [implementation reference](./docs/implementation.md) for protocol fields, checkpoint validation, continuation, and legacy format handling.
+The opaque path retains its existing native or checkpoint-aware failure policy. Plaintext preparation is not triggered by a failed opaque attempt, and a failed plaintext request preserves history. See the [implementation reference](./docs/implementation.md) for protocol fields, checkpoint validation, continuation, and legacy format handling.
 
-## Security and privacy
+## 🔒 Security and privacy
 
-Both modes send conversation context and the system prompt to the configured Responses backend. Remote V2 and Context Management also send active tool schemas; Codex-profile unary requests retain provider-supported tools.
+Both paths send conversation context to the configured provider. Plaintext preparation for ordinary history uses Pi's summary prompt without active tool declarations. Responses compaction and opaque conversion can send the active system prompt and provider-supported tool schemas.
 New checkpoints use format v4, including the snapshot cutoff for prepared checkpoints; v1–v3 checkpoints remain readable. Keep a v4-capable extension installed when resuming these sessions, because older versions cannot replay the new format.
 
 The session stores the provider ID, encrypted checkpoint, and bounded retained user items or Context Management output. It does not store credentials or authorization/request headers in checkpoint details.
@@ -268,7 +272,7 @@ Prepared failure handles carry a shorter summary (`t` elapsed seconds, `n` attem
 
 Long periods without bytes or parsed events produce an advisory snapshot after five minutes, not a new hard timeout: opaque compaction may legitimately be silent. Context Management retries a clean premature EOF once with a fresh collector after a short delay, sharing the original whole-request deadline. Provider-opening retries are separate; the normal agent retry setting does not govern this replay. Cancellation, changed ownership/provider binding, authentication errors, terminal failures, and invalid checkpoints are not retried. A failed retry preserves the existing foreground recovery path. Additional attempts may use provider quota. Diagnostics cannot determine which upstream component closed a stream by themselves.
 
-## Limitations
+## 🚧 Limitations
 
 - Backend compaction contracts and OAuth restrictions can change independently; keep backups of important sessions.
 - Older opaque history requires this extension, a matching API/profile/model, and a backend that accepts the checkpoint. Removing the extension exposes only the fallback marker and recent messages.
@@ -300,28 +304,6 @@ npm run package:pack -- codex-compact
 ```
 
 See the bundled [implementation reference](./docs/implementation.md) and repository [Codex mechanism notes](./docs/codex-compaction-mechanism.md).
-
-## Package layout
-
-```text
-packages/pi-codex-compact/
-├── src/                       # Implementation; index.ts is the thin source entrypoint
-├── dist/                      # Generated Jiti runtime, built from src/index.ts
-├── docs/                      # Published settings and implementation references
-├── scripts/build-runtime.mjs  # Runtime builder
-├── benchmark/                 # Repository-only benchmark and methodology
-└── test/                      # Behavior and lifecycle coverage
-```
-
-The generated runtime does not import back into `src`.
-
-## Keywords
-
-Pi extension, OpenAI Codex, ChatGPT OAuth, Azure OpenAI, Responses API, remote compaction, text summary, background preparation, context management, opaque checkpoint.
-
-## License
-
-[MIT](LICENSE)
 
 ## Optional session scratchpad
 
@@ -375,3 +357,25 @@ the readable handoff, not the server-controlled opaque checkpoint's exact conten
 
 See [Scratchpad tool contract](docs/scratchpad.md) for operations, limits, direct
 editing, and errors.
+
+## 🗂️ Package layout
+
+```text
+packages/pi-codex-compact/
+├── src/                       # Implementation; index.ts is the thin source entrypoint
+├── dist/                      # Generated Jiti runtime, built from src/index.ts
+├── docs/                      # Published settings and implementation references
+├── scripts/build-runtime.mjs  # Runtime builder
+├── benchmark/                 # Repository-only benchmark and methodology
+└── test/                      # Behavior and lifecycle coverage
+```
+
+The generated runtime does not import back into `src`.
+
+## 🔎 Keywords
+
+Pi extension, OpenAI Codex, ChatGPT OAuth, Azure OpenAI, DeepSeek, Responses API, remote compaction, text summary, background preparation, context management, opaque checkpoint.
+
+## 📄 License
+
+[MIT](LICENSE)

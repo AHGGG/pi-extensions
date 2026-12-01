@@ -6,6 +6,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   type SessionBeforeCompactEvent,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { abortable } from "./abortable.js";
 import {
@@ -40,7 +41,7 @@ import {
 } from "./compaction-failure.js";
 import { captureCompactionBranch } from "./compaction-ownership.js";
 import { validateContextManagementHistory } from "./context-management.js";
-import { type CompactionRoute, type RemoteCompactionProtocol, resolveCompactionRoute } from "./model-api.js";
+import { type RemoteCompactionProtocol, type ResponsesCompactionRoute, resolveCompactionPlan } from "./model-api.js";
 import { preparationFailureDetail, preparationFailureRetryable } from "./preparation-failure.js";
 import { type RejectedRoutes, rejectionRouteKey } from "./rejection-state.js";
 import { requestRemoteCompaction } from "./remote.js";
@@ -113,17 +114,17 @@ export function activeTools(pi: ExtensionAPI): Tool[] {
 }
 
 export function projectedCurrentMessages(
-  event: SessionBeforeCompactEvent,
-  route: Extract<CompactionRoute, { kind: "remote" }>,
+  entries: SessionEntry[],
+  route?: ResponsesCompactionRoute,
 ): { messages: AgentMessage[]; prior?: CodexCheckpointDetails } {
-  const leafId = event.branchEntries.at(-1)?.id ?? null;
-  const session = buildSessionContext(event.branchEntries, leafId);
-  const prior = latestCheckpoint(event.branchEntries);
+  const leafId = entries.at(-1)?.id ?? null;
+  const session = buildSessionContext(entries, leafId);
+  const prior = latestCheckpoint(entries);
   if (!prior) return { messages: session.messages };
-  if (prior.details.api !== route.api || prior.details.profile !== route.profile) {
+  if (!route || prior.details.api !== route.api || prior.details.profile !== route.profile) {
     throw new Error("The active opaque checkpoint belongs to an incompatible Responses API/profile");
   }
-  const projected = projectSessionCheckpointContext(session.messages, event.branchEntries, prior);
+  const projected = projectSessionCheckpointContext(session.messages, entries, prior);
   if (!projected) {
     throw new Error(
       "The saved transcript cannot verify the previous opaque checkpoint projection. History preserved; " +
@@ -179,20 +180,20 @@ export async function compactRemotely(
   fetch?: typeof globalThis.fetch,
   options: CompactionOperationOptions = {},
 ) {
-  if (settings.compactionMode === "text-summary") {
-    const textSummaryInput = options.textSummaryInput ?? captureTextSummaryInput(pi, ctx);
-    const { compactToText } = await import("./text-summary-operation.js");
-    return compactToText(pi, event, ctx, settings, ownerSignal, isCurrent, ownsStatus, fetch, {
-      ...options,
-      textSummaryInput,
-    });
-  }
   const model = ctx.model;
-  const configuredRoute = resolveCompactionRoute(model, settings);
+  const configuredRoute = resolveCompactionPlan(model?.api, settings);
   const signal = AbortSignal.any([event.signal, ownerSignal]);
   if (signal.aborted) return { cancel: true };
   if (configuredRoute.kind === "native" || !model)
     return settings.enabled && hasActiveCheckpointClaim(ctx.sessionManager.getBranch()) ? { cancel: true } : undefined;
+  if (configuredRoute.kind === "text-summary") {
+    const textSummaryInput = options.textSummaryInput ?? captureTextSummaryInput(pi, ctx);
+    const { compactToText } = await import("./text-summary-operation.js");
+    return compactToText(pi, event, ctx, settings, model, configuredRoute, ownerSignal, isCurrent, ownsStatus, fetch, {
+      ...options,
+      textSummaryInput,
+    });
+  }
   let route = configuredRoute;
   // Keep the preference identity stable; the dispatch identity uses resolved auth.
   const publicRouteKey = rejectionRouteKey(model, configuredRoute);
@@ -343,7 +344,7 @@ export async function compactRemotely(
             ? "Responses Remote V2…"
             : "Responses Compact API…",
       );
-    const current = projectedCurrentMessages(event, route);
+    const current = projectedCurrentMessages(event.branchEntries, route);
     if (checkpoint && current.prior && checkpoint.details.provider !== model.provider) {
       // Prepared handles only carry opaque checkpoints. Plaintext transfer belongs
       // to the foreground/context owner, never to an unusable speculative result.
@@ -661,7 +662,7 @@ export async function compactRemotely(
     let recoveryFailure = "none";
     let recoveryOutcome: "failed" | "ready" = "failed";
     try {
-      const current = projectedCurrentMessages(event, route);
+      const current = projectedCurrentMessages(event.branchEntries, route);
       if (!current.prior) throw new Error("Checkpoint recovery lost its checkpoint");
       const messages = summaryPrefix(current.messages, keptMessages(event), fingerprintMessage);
       // Native fallback is intentionally lossy, but never bypass projection or ownership checks.

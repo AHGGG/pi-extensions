@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   convertToLlm,
   type ExtensionAPI,
@@ -9,8 +9,8 @@ import {
 import { abortable } from "./abortable.js";
 import { checkpointMarker, fingerprintMessage, hasActiveCheckpointClaim, latestCheckpoint } from "./checkpoint.js";
 import { projectedKeptMessages } from "./checkpoint-projection.js";
-import { recoverCheckpoint, summaryPrefix } from "./checkpoint-recovery.js";
-import { resolveCompactionBinding, sameCompactionBinding } from "./compaction-binding.js";
+import { summarizeCheckpoint, summaryCompactionResult, summaryPrefix } from "./checkpoint-recovery.js";
+import { bindCompactionPlan, sameCompactionBinding } from "./compaction-binding.js";
 import {
   type CompactionOperationOptions,
   captureTextSummaryInput,
@@ -18,7 +18,8 @@ import {
   promptAndToolsTokens,
 } from "./compaction-operation.js";
 import { captureCompactionBranch } from "./compaction-ownership.js";
-import { resolveCompactionRoute } from "./model-api.js";
+import type { TextSummaryPlan } from "./model-api.js";
+import { summarizePlaintext } from "./native-text-summary.js";
 import { preparationFailureDetail, preparationFailureRetryable } from "./preparation-failure.js";
 import { abortError } from "./remote-types.js";
 import { RequestDiagnostics, type RequestOutcome } from "./request-diagnostics.js";
@@ -39,24 +40,19 @@ export async function compactToText(
   event: SessionBeforeCompactEvent,
   ctx: ExtensionContext,
   settings: CodexCompactSettings,
+  model: Model<Api>,
+  plan: TextSummaryPlan,
   ownerSignal: AbortSignal,
   isCurrent: () => boolean,
   ownsStatus: () => boolean,
   fetch?: typeof globalThis.fetch,
   options: CompactionOperationOptions = {},
 ) {
-  const model = ctx.model;
-  if (!settings.enabled) return undefined;
   const signal = AbortSignal.any([
     ownerSignal,
     event.signal,
     ...(options.deadlineSignal ? [options.deadlineSignal] : []),
   ]);
-  const route = resolveCompactionRoute(model, settings);
-  if (!model || route.kind !== "remote") {
-    if (ctx.hasUI) ctx.ui.notify("Text summary requires a supported Responses provider; history preserved.", "warning");
-    return { cancel: true };
-  }
   const sessionId = ctx.sessionManager.getSessionId();
   const filePathRoot = summaryPathRoot(ctx);
   const { thinkingLevel, systemPrompt, tools } = options.textSummaryInput ?? captureTextSummaryInput(pi, ctx);
@@ -113,7 +109,7 @@ export async function compactToText(
         );
       const current = (() => {
         try {
-          return projectedCurrentMessages(event, route);
+          return projectedCurrentMessages(event.branchEntries, plan.checkpointRoute);
         } catch {
           return invalid(
             "Existing checkpoint API/profile or history projection is incompatible; restore its issuing route or branch before it",
@@ -128,17 +124,9 @@ export async function compactToText(
       const messages = summaryPrefix(current.messages, kept, fingerprintMessage);
       if (!messages.length || !matchedToolPairs(messages) || !matchedToolPairs(kept))
         invalid("Text summary cut point cannot preserve complete history and tool pairs; history preserved");
-      const frozenMessages = convertToLlm(JSON.parse(JSON.stringify(messages)) as AgentMessage[]);
-      const priorCheckpoint = current.prior
-        ? JSON.parse(
-            JSON.stringify({
-              marker: checkpointMarker(current.prior.checkpointId),
-              replacementHistory: current.prior.replacementHistory,
-            }),
-          )
-        : undefined;
+      const frozenMessages: typeof messages = JSON.parse(JSON.stringify(messages));
       const resolved = await abortable(
-        diagnostics.wait("binding", () => resolveCompactionBinding(ctx, model, settings, valid, diagnostics)),
+        diagnostics.wait("binding", () => bindCompactionPlan(ctx, model, settings, plan, valid, diagnostics)),
         signal,
       );
       if (!valid()) return cancelled();
@@ -196,54 +184,74 @@ export async function compactToText(
         invalid("Model output/context limit is too small for a safe text summary; select a model with more capacity");
       if (ownsStatus()) ctx.ui.setStatus("codex-compact", "Preparing text summary…");
       if (!valid()) return cancelled();
-      const compaction = await abortable(
-        recoverCheckpoint(
-          {
-            provider: resolved.provider,
-            model,
-            thinkingLevel,
-            profile: resolved.route.profile,
-            protocol: resolved.route.protocol,
-            context: {
-              systemPrompt,
-              tools,
-              messages: frozenMessages,
-            },
-            apiKey: resolved.auth.apiKey,
-            headers: resolved.auth.headers,
-            env: resolved.auth.env,
-            signal,
-            sessionId,
-            requestTimeoutMs: settings.requestTimeoutMs,
-            maxRetries: settings.maxRetries,
-            scratchpadSnapshot,
-            scratchpadOmittedForSize,
-            diagnostics,
-            priorCheckpoint,
-            fetch: async (input, init) => {
-              if (!valid()) {
-                localAbort = true;
-                throw abortError();
-              }
-              lastHttpStatus = undefined;
-              diagnostics.endpoint(input instanceof Request ? input.url : String(input));
-              const response = await (fetch ?? globalThis.fetch)(input, init);
-              lastHttpStatus = response.status;
-              if (!valid()) {
-                localAbort = true;
-                void response.body?.cancel().catch(() => undefined);
-                throw abortError();
-              }
-              return response;
-            },
-          },
-          { ...event, preparation },
-          true,
-          filePathRoot,
-        ),
+      const isDispatchCurrent = () => {
+        if (!valid()) return false;
+        const provider = ctx.modelRegistry.getProvider(model.provider);
+        return provider === resolved.provider && provider.streamSimple === resolved.binding.streamSimple;
+      };
+      const summaryRequest = {
+        model,
+        thinkingLevel,
         signal,
-      );
+        sessionId,
+        requestTimeoutMs: settings.requestTimeoutMs,
+        maxRetries: settings.maxRetries,
+        scratchpadSnapshot,
+        scratchpadOmittedForSize,
+        diagnostics,
+        fetch: (async (input, init) => {
+          if (!isDispatchCurrent()) {
+            localAbort = true;
+            throw abortError();
+          }
+          lastHttpStatus = undefined;
+          diagnostics.endpoint(input instanceof Request ? input.url : String(input));
+          const response = await (fetch ?? globalThis.fetch)(input, init);
+          lastHttpStatus = response.status;
+          if (!isDispatchCurrent()) {
+            localAbort = true;
+            void response.body?.cancel().catch(() => undefined);
+            throw abortError();
+          }
+          return response;
+        }) satisfies typeof globalThis.fetch,
+      };
+      const checkpointRoute = resolved.route.checkpointRoute;
+      let summary: Awaited<ReturnType<typeof summarizeCheckpoint>>;
+      if (current.prior) {
+        if (!checkpointRoute) return invalid("Existing checkpoint requires its compatible issuing route");
+        summary = await abortable(
+          summarizeCheckpoint(
+            {
+              ...summaryRequest,
+              provider: resolved.provider,
+              profile: checkpointRoute.profile,
+              protocol: checkpointRoute.protocol,
+              context: { systemPrompt, tools, messages: convertToLlm(frozenMessages) },
+              apiKey: resolved.auth.apiKey,
+              headers: resolved.auth.headers,
+              env: resolved.auth.env,
+              priorCheckpoint: {
+                marker: checkpointMarker(current.prior.checkpointId),
+                replacementHistory: current.prior.replacementHistory,
+              },
+            },
+            { maxTokens: outputBudget, customInstructions: event.customInstructions, textSummary: true },
+          ),
+          signal,
+        );
+      } else {
+        summary = await summarizePlaintext(ctx.modelRegistry, frozenMessages, {
+          ...summaryRequest,
+          auth: resolved.auth,
+          isCurrent: isDispatchCurrent,
+          maxTokens: outputBudget,
+          responses: !!checkpointRoute,
+          customInstructions: event.customInstructions,
+        });
+      }
       if (!valid()) return cancelled();
+      const compaction = summaryCompactionResult(summary, preparation, true, filePathRoot);
       // Some OAuth adapters omit max_output_tokens. Enforce our local accepted-result
       // budget as well as requesting an output limit from compatible providers.
       const summaryTokens = Math.ceil(compaction.summary.length / 4);
